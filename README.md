@@ -65,6 +65,7 @@ three repetitions, 200-token answers to short prompts; receipts in the working f
 | Lowest available memory under load (MemAvailable) | 8.7 GiB (head), 9.2 GiB (worker) |
 | Swapping | no request swapped out by Flare; host swap-out stayed at its baseline |
 | Time from launching the ranks to a ready API | about 2 minutes, with the core already prepared |
+| Recovery after rebooting both nodes (production armed, no login) | serving again 7 min 37 s after the head came back |
 
 For comparison, the publisher reports 7.45K tok/s prefill, 73.7 tok/s code at one request and 158
 tok/s at eight, with the model card's `-12G` reserve and its own prompts and answer lengths. We use `-10G`: with `-12G` our nodes had room
@@ -83,19 +84,39 @@ for only 109K KV tokens, too few for a 128K prompt.
 
 ## The TrellisMX v2 port (in progress)
 
-The published TrellisMX v2 package of this model only runs on a single machine with two RTX PRO 6000 cards.
-It cannot run on DGX Spark. The plan is to add the missing pieces so the model can be rebuilt for
-two Sparks, in five steps:
+Brandon M. Music's TrellisMX v2 package (2.445 bpw, trained with online QAD and on-policy
+distillation) is smaller than the 2.65 bpw build above, so on two Sparks it would leave more memory
+for the KV cache. It is published only for a single machine with two RTX PRO 6000 cards (SM120), and
+its decoding kernels do not run on the GB10 chip (SM121). This port rebuilds it for two Sparks. It
+then has to beat the production recipe above in a matched A/B test before it replaces it; that
+recipe stays as the rollback.
 
-1. A loader that turns the trained weights into safe files and maps every tensor to the model,
-   plus the speculative drafter. **Done (Mac only, tested; no kernels yet).**
-2. The decoding kernels, ported to the GB10 chip.
-3. The engine build and a small test export across both machines.
-4. The full export and the quality and speed tests.
-5. The production switch, with the current model kept as the rollback.
+| Step | What | State (2026-12-26) |
+|---|---|---|
+| 1 | Loader: the trained weights to safe files, every tensor mapped to the model, plus the speculative drafter and an export gate | **Done** (merged, Mac only, tested) |
+| 2 | Decoding kernels ported to GB10 (`sm_121a`) | **Research done, porting not started** |
+| 3 | Engine build and a small two-node test export | Not started |
+| 4 | Full export, then quality and speed tests against the production recipe | Not started |
+| 5 | Switch, only if it wins; the 2.65 bpw recipe is the rollback | Not started |
 
-Status: step 1 is done. The export gate refuses every export until the step 2 kernels exist. The
-production recipe above runs on the Sparks meanwhile. Design and findings: `docs/wave-1-loader-drafter.md`.
+What step 2's research found:
+
+- **The author's working kernels are CUDA C++ built for SM120.** Their CuTeDSL versions are
+  incomplete, so the port either rewrites them in CuTeDSL on a FlashInfer fork or compiles the CUDA
+  C++ for `sm_121a`. Tile sizes, stages and shared memory have to come from probes on GB10, not
+  from the RTX PRO 6000 kernels.
+- **The GB10 memory is slower** (LPDDR5x, about 273 GB/s), so the decode kernels need their own
+  tuning; a bandwidth estimate puts the target at about 48–63 tok/s for one request.
+- **DeepSeek's own DeepInfer engine does not help directly:** its MoE and mHC kernels need SM100
+  features GB10 lacks, and it does not know the TrellisMX codec. Its model code is still useful as
+  a numeric reference for correctness tests.
+- **The Engram tables are shared.** The 1214 Engram files in the 2.65 bpw package are byte-identical
+  to the TrellisMX v2 package's, so the port reuses the ones already on the nodes.
+- **The production recipe doubles as the port's baseline.** Its speed and memory receipts are the
+  numbers the port has to beat.
+
+The export gate refuses every export until the step 2 kernels exist. Design and findings:
+`docs/wave-1-loader-drafter.md`.
 
 ## Layout
 
