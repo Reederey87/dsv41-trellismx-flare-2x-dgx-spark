@@ -39,7 +39,7 @@ to production closes window 2 with the new kit's `window.sh restore`.
 | Engine | official `flare-linux-arm64.tgz` from tag v0.7.11 (commit `bf94837e`); archive and extracted executable sha256 pinned in `window.conf` |
 | Core | downloaded per rank with `flare download --rank N --tensor-parallel 2` at the pinned revision; each rank serves the cache entry its own download printed, with `--prestaged --tensor-parallel 2 --deployment gb10-tp2-cluster` (Flare's mode for independently acquired rank-local cores) |
 | Trust | publisher profile pinned by sha256; signing key pinned by fingerprint; private `trust.toml` and `config.toml` under the runtime tree (`~/.config/flare` is never read or written) |
-| Serving | rank 0 on the head, rank 1 on the worker, each given its own core path, loopback port 8002, rendezvous on the fabric at port 29810, `--memory-limit -10G` (window 2; the model card's `-12G` in window 1) `--kv-cache-limit memory --embedding-table-storage disk --embedding-table-cache-size 1GiB --max-concurrency 8` (model card settings) |
+| Serving | rank 0 on the head, rank 1 on the worker, each given its own core path, loopback port 8002, rendezvous on the fabric at port 29810, `--memory-limit -10G` (window 2; the model card's `-12G` in window 1) `--kv-cache-limit memory --embedding-table-storage disk --embedding-table-cache-size 1GiB` (model card settings), plus `--max-concurrency 8` (this kit's tested value; the publisher's benchmark server had 16) |
 | Units | every candidate unit is transient (`dsv41-lil-*`); rank and watchdog units have lifetime cap `RANK_MAX_S` (now `infinity`, see serve), downloads `DOWNLOAD_TIMEOUT_S`; each rank is bound (`BindsTo=`) to its own node's memory watchdog. The only persistent units are the production watchdog timer and service on the head (`window.sh arm`); GLM's units are masked |
 
 ## Procedure
@@ -189,6 +189,17 @@ Window 1 (`lil-20261226T174641Z`) used the model card's `--memory-limit -12G`. W
 loads 102.25 GiB, so Flare had 0.12 GiB left for KV: a pool of 109,184 tokens for the whole server
 (`max_model_len` 109,184). The 128K prefill then failed with HTTP 400. The window passed G1 and G2
 and was kept. Its bench receipt holds the C=1 prefill rows for 8K to 64K only.
+
+**Later finding (2026-12-26, after production).** The gap to the card's 2.32M KV tokens at `-12G`
+is mostly memory accounting. With an explicit reserve, Flare's KV budget is `MemAvailable` −
+reserve − about 1.13 GiB of later buffers (the 1 GiB Engram cache plus staging; both windows' plan
+lines reconcile to 1.13 GiB). This kit's `vm.min_free_kbytes` of 1 GiB (checked by `preflight` and
+the automatic start) contributes to the gap between free and available memory: at plan time MemFree
+was 14.62 GiB but MemAvailable only 13.25 GiB. The crash-kernel reserve is already 0 on both nodes, and the two
+nodes run identical firmware. The publisher's kernel settings are not published, so the exact
+headroom match with their `-12G` is not proven. On SparkModelBench (a newer protocol than the
+publisher's), this recipe comes within 3% of the card's code, eight-request and prefill figures
+(top-level README).
 
 - **Independent variable:** `--memory-limit -12G` → `-10G`. That is the zero-swap reserve measured
   for the 1214 build with disk-backed Engram on GB10 (WARMIND 1214 DGX Spark guide). GLM T runs at

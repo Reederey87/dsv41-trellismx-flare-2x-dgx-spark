@@ -1,4 +1,4 @@
-DeepSeek-V4.1-Flash-1214 TrellisMX v2 on 2x DGX Spark (Flare)
+DeepSeek-V4.1-Flash-1214 TrellisMX on 2x DGX Spark (Flare)
 Copyright 2026 Reederey87
 
 This kit adapts work from these projects. Their licences and notices apply to the parts taken
@@ -11,6 +11,8 @@ from them:
 - FlashInfer - Apache-2.0
 - DeepSeek-V4.1-Flash-1214 model weights (deepseek-ai) - MIT
 - DeepSeek-V4.1-Flash-1214-TrellisMX-v2-Flare model files (brandonmusic) - MIT
+- DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE package (local-inference-lab), served by the
+  production recipe and not redistributed here - MIT
 
 Modified files: the patches in patches/recipes/ change hyperflare-recipes source files. Each patch
 states what it changes. tests/fixtures/npk2_lock.json is an unmodified copy of the author's codec

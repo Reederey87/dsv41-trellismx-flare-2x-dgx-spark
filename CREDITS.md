@@ -12,4 +12,5 @@
 | [vLLM](https://github.com/vllm-project/vllm) | Read-only reference for weight names and the drafter | Apache-2.0 |
 | [NVIDIA Model Optimizer](https://nvidia.github.io/Model-Optimizer/guides/quantization_aware_training_and_distillation.html) | Reference for quantization-aware distillation (QAD), cited in the README | Apache-2.0 |
 | [WARMIND DGX Spark guide](https://github.com/jcartu/WARMIND) (Joshua Cartu) | Evidence for the 10 GiB zero-swap memory reserve | see repository |
+| [SparkModelBench](https://github.com/Enntity/sparkmodelbench) (Enntity), running [RigMark](https://github.com/alexellis/rigmark) (Alex Ellis, OpenFaaS Ltd) | Speed comparison with the publisher's run, cited in the README; run as a tool, no code copied | AGPL-3.0-only (SparkModelBench), MIT (RigMark) |
 | [eidonix PRQ 1214 Flare package](https://huggingface.co/eidonix/DeepSeek-V4.1-Flash-1214-PRQ-TP2-FLARE) | Reference DGX Spark measurements | see model card |
