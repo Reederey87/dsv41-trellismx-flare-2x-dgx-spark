@@ -1,0 +1,168 @@
+"""Mac-side checks for the LIL control window kit (windows/lil-gb10). Self-contained."""
+
+from __future__ import annotations
+
+import importlib.util
+import itertools
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+WINDOW = Path(__file__).resolve().parents[1] / "windows" / "lil-gb10"
+GIB = 1 << 30
+
+
+def load(name: str):
+    sys.path.insert(0, str(WINDOW))
+    try:
+        spec = importlib.util.spec_from_file_location(f"lil_{name}", WINDOW / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+    finally:
+        sys.path.remove(str(WINDOW))
+
+
+def conf() -> dict[str, str]:
+    values = {}
+    for line in (WINDOW / "window.conf").read_text().splitlines():
+        if line and not line.startswith("#") and "=" in line:
+            key, _, value = line.partition("=")
+            values[key] = value.replace("$R", values.get("R", "$R"))
+    return values
+
+
+def render(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["bash", str(WINDOW / "window.sh"), "render", *args], check=False, capture_output=True,
+                          text=True)
+
+
+def test_conf_is_isolated_from_glm_and_user_config():
+    c = conf()
+    assert c["R"] != c["GLM_ROOT"] and not c["R"].startswith(c["GLM_ROOT"] + "/")
+    assert c["API_PORT"] != "8001" and c["RENDEZVOUS_PORT"] != "29800"
+    assert c["BIN"].startswith(c["R"] + "/bin/flare-0.7.11/")
+    assert "/v0.7.11/" in c["FLARE_URL"] and len(c["FLARE_TGZ_SHA256"]) == 64
+    assert len(c["REVISION"]) == 40 and len(c["PUBLISHER_KEY_FPR"]) == 64
+    assert "~" not in (WINDOW / "window.conf").read_text().replace("# ", "")
+
+
+CORE0 = "/home/nvidia/dsv41-flare/cores/models/x/v/model.safetensors"
+CORE1 = "/home/nvidia/dsv41-flare/cores/models/x/v1/model.safetensors"
+
+
+def test_render_pins_prestaged_tp2_and_everything():
+    c = conf()
+    for rank, core in (("0", CORE0), ("1", CORE1)):
+        result = render(rank, core)
+        assert result.returncode == 0, result.stderr
+        argv = result.stdout.splitlines()
+        assert argv[:5] == [c["BIN"], "run", core, "--rank", rank]
+        assert "--prestaged" in argv and "--offline" in argv and "--verify-weights" in argv
+        pairs = dict(itertools.pairwise(argv[5:]))
+        assert pairs["--tensor-parallel"] == c["TENSOR_PARALLEL"] == "2"
+        assert pairs["--deployment"] == c["DEPLOYMENT"]
+        assert pairs["--config"] == f"{c['R']}/config.toml"
+        assert pairs["--rendezvous"] == f"{c['HEAD_FABRIC']}:{c['RENDEZVOUS_PORT']}"
+        assert pairs["--port"] == c["API_PORT"] and pairs["--host"] == "127.0.0.1"
+        assert pairs["--memory-limit"] == c["MEMORY_LIMIT"] and pairs["--max-concurrency"] == c["MAX_CONCURRENCY"]
+        assert pairs["--embedding-table-storage"] == "disk"
+        assert pairs["--dangerously-accept-publisher"] == c["PUBLISHER_NS"]
+        assert pairs["--dangerously-approve-key"] == c["PUBLISHER_KEY_FPR"]
+        assert pairs["--core-cache"] == f"{c['R']}/cores" and pairs["--trust-store"] == f"{c['R']}/trust.toml"
+        assert not any(a.startswith(("/home/nvidia/b12x", "~")) for a in argv)
+    assert render("0", CORE0).stdout.splitlines()[5:] == render("1", CORE1).stdout.splitlines()[5:]
+
+
+@pytest.mark.parametrize("args", [("0",), ("1",), ("0", "relative/model.safetensors"), ("2", CORE0), ()])
+def test_render_rejects_bad_rank_or_core(args):
+    result = render(*args)
+    assert result.returncode != 0 and "FAIL" in result.stderr
+
+
+def meminfo(avail_gib: float, swap_used_gib: float = 0) -> str:
+    kb = 1024 * 1024
+    return (f"MemTotal: {121 * kb} kB\nMemFree: {int(avail_gib * kb)} kB\nMemAvailable: {int(avail_gib * kb)} kB\n"
+            f"SwapTotal: {16 * kb} kB\nSwapFree: {int((16 - swap_used_gib) * kb)} kB\n")
+
+
+def test_memwatch_gate_kill_low_and_swap():
+    mw = load("memwatch")
+    gate = mw.Gate(kill_gib=4, abort_gib=6, samples=2)
+    assert gate.observe(mw.parse(meminfo(10))) is None
+    assert gate.observe(mw.parse(meminfo(5))) is None
+    assert gate.observe(mw.parse(meminfo(10))) is None  # recovery resets the count
+    assert gate.observe(mw.parse(meminfo(5))) is None
+    assert gate.observe(mw.parse(meminfo(5))) == "memavailable-low"
+    assert gate.lowest == pytest.approx(5 * GIB, rel=1e-3)
+    assert mw.Gate(4, 6, 2).observe(mw.parse(meminfo(3.9))) == "memavailable-below-kill"  # one sample is enough
+    gate = mw.Gate(4, 6, 2)
+    assert gate.observe(mw.parse(meminfo(10, 1))) is None
+    assert gate.observe(mw.parse(meminfo(10, 6))) == "swap-growth"
+
+
+def test_memwatch_follower_counts_only_new_samples():
+    mw = load("memwatch")
+    now = [100.0]
+    follower = mw.WorkerFollower("w", "/x", clock=lambda: now[0])
+    assert follower.verdict(15) == (False, None)  # nothing yet, inside the grace period
+    follower.feed('{"seq": 0, "avail_gib": 50, "breach": null}')
+    assert follower.verdict(15) == (True, None)
+    now[0] = 110
+    follower.feed('{"seq": 0, "avail_gib": 50, "breach": null}')  # a repeated sample is not fresh
+    assert follower.verdict(15) == (False, None)
+    now[0] = 116
+    assert follower.verdict(15) == (False, "worker-telemetry-lost")
+    follower.feed("not json")
+    follower.feed('{"seq": 1, "avail_gib": 3, "breach": "memavailable-below-kill"}')
+    assert follower.verdict(15) == (False, "worker-memavailable-below-kill")
+
+
+def test_memwatch_follower_lost_before_first_sample():
+    mw = load("memwatch")
+    now = [0.0]
+    follower = mw.WorkerFollower("w", "/x", clock=lambda: now[0])
+    now[0] = 16
+    assert follower.verdict(15) == (False, "worker-telemetry-lost")
+
+
+def test_memwatch_parse_rejects_incomplete():
+    mw = load("memwatch")
+    with pytest.raises(ValueError):
+        mw.parse("MemTotal: 1 kB\n")
+
+
+def test_release_cache_skips_symlinks(tmp_path):
+    rc = load("release_cache")
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "x.bin").write_bytes(b"x" * 4096)
+    (tmp_path / "y").write_bytes(b"y" * 10)
+    os.symlink(tmp_path / "y", tmp_path / "a" / "link")
+    result = rc.release([str(tmp_path)])
+    assert result == {"files": 2, "bytes_advised": 4106, "fadvise": hasattr(os, "posix_fadvise"),
+                      "data_deleted": False}
+
+
+def test_release_cache_runs_from_stdin(tmp_path):
+    (tmp_path / "f").write_bytes(b"z")
+    source = (WINDOW / "release_cache.py").read_text()
+    out = subprocess.run([sys.executable, "-", str(tmp_path)], input=source, capture_output=True, text=True,
+                         check=True)
+    assert json.loads(out.stdout)["files"] == 1
+
+
+def test_bench_vocabulary_and_prompts_are_deterministic(tmp_path):
+    bench = load("bench")
+    vocab = {f"Ġword{chr(97 + i % 26)}{chr(97 + i // 26 % 26)}": i for i in range(400)}
+    vocab["<special>"] = 400
+    tokenizer = tmp_path / "tokenizer.json"
+    tokenizer.write_text(json.dumps({"model": {"vocab": vocab},
+                                     "added_tokens": [{"id": 400, "special": True}]}))
+    ids = bench.vocabulary(tokenizer)
+    assert 400 not in ids and len(ids) == 400
+    assert bench.prompt_ids(ids, 64, [1, "x"]) == bench.prompt_ids(ids, 64, [1, "x"])
+    assert bench.prompt_ids(ids, 64, [1, "x"]) != bench.prompt_ids(ids, 64, [1, "y"])
