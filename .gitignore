@@ -41,3 +41,6 @@ local/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Pinned tokenizer is staged next to the window kit, never committed
+windows/*/tokenizer.json
