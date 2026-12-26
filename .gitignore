@@ -12,6 +12,11 @@ spec/
 *.env
 *.token
 *token-file*
+token
+tokens/
+secrets/
+credentials*
+trust.toml
 *.key
 *.pem
 
@@ -21,6 +26,13 @@ spec/
 *.bin
 *.safetensors
 *.gguf
+*.pkl
+*.pickle
+*.ckpt
+*.npz
+*.tmp
+*.part
+*.incomplete
 
 # Local state
 local/
