@@ -1,0 +1,25 @@
+[project]
+name = "dsv41-trellismx-flare-kit"
+version = "0.1.0"
+description = "Kit to rebuild DeepSeek-V4.1-Flash-1214 TrellisMX v2 for 2x DGX Spark (GB10) with Flare v0.7.11"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.0",
+    "safetensors>=0.5",
+    "torch>=2.10",
+    "huggingface_hub>=0.30",
+]
+
+[tool.uv]
+package = false
+
+[dependency-groups]
+dev = ["pytest>=8", "ruff>=0.14"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "overlay"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 110
