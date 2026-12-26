@@ -96,6 +96,14 @@ def validate_prefill(rows, length):
         raise ValueError("prefill exact-length or observed cold-cache contract failed")
 
 
+def server_cap(base, model):
+    """The served model's per-request token cap from /v1/models (max_model_len), or None if not reported."""
+    with urllib.request.urlopen(base + "/v1/models", timeout=30) as response:
+        models = json.load(response).get("data") or []
+    cap = next((m for m in models if m.get("id") == model), {}).get("max_model_len")
+    return int(cap) if cap is not None else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", required=True)
@@ -113,7 +121,9 @@ def main():
     if args.reps < 1 or args.decode_tokens < 2:
         parser.error("positive reps and decode budget >=2 required")
     vocab = vocabulary(args.tokenizer)
-    manifest = {"schema": 1, "engine": "flare", "seed": args.seed, "model": args.model,
+    cap = server_cap(args.base, args.model)
+    skipped = 0
+    manifest = {"max_model_len": cap, "schema": 1, "engine": "flare", "seed": args.seed, "model": args.model,
                 "tokenizer_sha256": hashlib.sha256(args.tokenizer.read_bytes()).hexdigest(),
                 "temperature": 1.0, "top_p": 0.95, "slot_cap": args.slot_cap,
                 "reps": args.reps, "decode_budget": args.decode_tokens,
@@ -175,6 +185,11 @@ def main():
         for rep in range(args.reps):
             for concurrency in map(int, args.concurrency.split(",")):
                 for length in map(int, args.lengths.split(",")):
+                    if cap is not None and length + 1 > cap:  # prompt plus the one generated token
+                        skipped += 1
+                        emit({"kind": "prefill", "rep": rep, "concurrency": concurrency, "length": length,
+                              "slot_cap": args.slot_cap, "skipped": f"exceeds the server's max_model_len {cap}"})
+                        continue
                     bodies = []
                     for i in range(concurrency):
                         item = body(args.seed + i)
@@ -207,6 +222,8 @@ def main():
                         except ValueError as error:
                             record["per_position_note"] = str(error)
                     emit(record)
+    if skipped:  # the matrix is incomplete: G4 fails, but every other row is already written
+        raise SystemExit(f"{skipped} prefill rows skipped: longer than the server's max_model_len {cap}")
 
 
 if __name__ == "__main__":

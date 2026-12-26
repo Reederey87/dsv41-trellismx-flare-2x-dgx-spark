@@ -192,3 +192,27 @@ def test_conf_memory_and_supervisor_limits():
     usage = subprocess.run(["bash", str(WINDOW / "window.sh"), "no-such-command"], check=False,
                            capture_output=True, text=True).stderr
     assert "supervise LABEL" in usage and "keep" in usage
+
+
+def test_bench_reads_server_cap(monkeypatch):
+    bench = load("bench")
+
+    class Reply:
+        def __init__(self, data):
+            self.data = data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def read(self, *a):
+            return json.dumps(self.data).encode()
+
+    two = {"data": [{"id": "other", "max_model_len": 5}, {"id": "m", "max_model_len": 109184}]}
+    monkeypatch.setattr(bench.urllib.request, "urlopen", lambda *a, **k: Reply(two))
+    assert bench.server_cap("http://x", "m") == 109184
+    assert bench.server_cap("http://x", "missing") is None
+    monkeypatch.setattr(bench.urllib.request, "urlopen", lambda *a, **k: Reply({"data": [{"id": "m"}]}))
+    assert bench.server_cap("http://x", "m") is None

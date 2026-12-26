@@ -16,7 +16,7 @@ production change: adoption is the owner's decision alone, made after the receip
 | Engine | official `flare-linux-arm64.tgz` from tag v0.7.11 (commit `bf94837e`); archive and extracted executable sha256 pinned in `window.conf` |
 | Core | downloaded per rank with `flare download --rank N --tensor-parallel 2` at the pinned revision; each rank serves the cache entry its own download printed, with `--prestaged --tensor-parallel 2 --deployment gb10-tp2-cluster` (Flare's mode for independently acquired rank-local cores) |
 | Trust | publisher profile pinned by sha256; signing key pinned by fingerprint; private `trust.toml` and `config.toml` under the runtime tree (`~/.config/flare` is never read or written) |
-| Serving | rank 0 on the head, rank 1 on the worker, each given its own core path, loopback port 8002, rendezvous on the fabric at port 29810, `--memory-limit -12G --kv-cache-limit memory --embedding-table-storage disk --embedding-table-cache-size 1GiB --max-concurrency 8` (model card settings) |
+| Serving | rank 0 on the head, rank 1 on the worker, each given its own core path, loopback port 8002, rendezvous on the fabric at port 29810, `--memory-limit -10G` (window 2; the model card's `-12G` in window 1) `--kv-cache-limit memory --embedding-table-storage disk --embedding-table-cache-size 1GiB --max-concurrency 8` (model card settings) |
 | Units | every candidate unit is transient (`dsv41-lil-*`); rank and watchdog units have lifetime cap `RANK_MAX_S` (now `infinity`, see serve), downloads `DOWNLOAD_TIMEOUT_S`; each rank is bound (`BindsTo=`) to its own node's memory watchdog; GLM's owner unit stays enabled, so a head reboot starts GLM (see the reboot note) |
 
 ## Procedure
@@ -108,6 +108,30 @@ Result: **PASS** only if G1–G5 all pass. Otherwise **FAIL**, with the first fa
 Informational only, never gating: comparison with the model card's figures (73.7 tok/s code decode
 at C=1, 158 tok/s at C=8, 7.45K tok/s cold prefill) and with GLM T. A PASS is evidence; it is
 not adoption.
+
+## Window 2: the memory reserve (pre-registered 2026-12-26, before the restart)
+
+Window 1 (`lil-20261226T174641Z`) used the model card's `--memory-limit -12G`. With 8 slots a rank
+loads 102.25 GiB, so Flare had 0.12 GiB left for KV: a pool of 109,184 tokens for the whole server
+(`max_model_len` 109,184). The 128K prefill then failed with HTTP 400. The window passed G1 and G2
+and was kept. Its bench receipt holds the C=1 prefill rows for 8K to 64K only.
+
+- **Independent variable:** `--memory-limit -12G` → `-10G`. That is the zero-swap reserve measured
+  for the 1214 build with disk-backed Engram on GB10 (WARMIND 1214 DGX Spark guide). GLM T runs at
+  `-4G` on these nodes, but it has no Engram row cache.
+- **Frozen:** binary v0.7.11, core `72eace01` `gb10-tp2-cluster`, `--max-concurrency 8`, the
+  Engram settings (disk, 1 GiB row cache), ports, and everything else in `window.conf`.
+- **Gate:**
+  - the KV pool is at least 1,049,600 tokens, enough to hold all eight 128K prompts at once
+    (8 × (131,072 + 1), rounded up to 128-token pages);
+  - G1-G3, with the watchdogs at 5 and 7 GiB;
+  - swap-out stays flat on both nodes over the whole run (`pswpout` delta under 256 pages, and
+    `flare_swapped_requests` 0);
+  - G4: the full speed-smoke matrix, every length at every concurrency, with no rows skipped.
+    `bench.py` exits non-zero when any row was skipped.
+- **Rollback:** `MEMORY_LIMIT=-12G` (window 1), or `window.sh restore` for GLM T.
+- **Order:** `window.sh restore` closes window 1, returns GLM T and records G5 for window 1. Then
+  `serve` opens window 2: fence, download (from cache), start, identity, smoke, keep, bench.
 
 ## Abort and rollback
 
