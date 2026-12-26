@@ -18,7 +18,8 @@
 #   fence [SECS]   arm the dead-man restore, disarm the GLM healers, stop GLM T on both ranks
 #   download | wait-download | start | wait-ready | identity | smoke | bench   single steps
 #   stop           stop both candidate ranks and confirm their processes are gone on both nodes
-#   restore        stop the candidate, restore GLM T through its own unit, re-arm the healers
+#   restore        stop the candidate; with GLM_RETURN=1 also restore GLM T and re-arm its healers
+#                  (GLM_RETURN=0, the owner's choice since 2026-12-26: GLM is never started)
 #   abort REASON [LABEL]  record REASON, then restore; LABEL binds the abort to one window
 #   render RANK CORE      print the serving argv for a rank (used by start, identity and tests)
 #
@@ -184,9 +185,13 @@ cmd_preflight() {
         [[ $(grep "^$k=" <<<"$head") == "$(grep "^$k=" <<<"$worker")" ]] || die "nodes differ on $k"
     done
     [[ ! -s $LABEL_FILE ]] || die "window $(cat "$LABEL_FILE") is open or stale; run restore first"
-    [[ $(unit_state here b12x-flare-production.service) == active ]] || die "GLM owner is not active"
-    systemctl --user is-enabled --quiet b12x-flare-production.service || die "GLM owner is not enabled (reboot safety)"
-    glm_healthy || die "GLM /health is not ok"
+    if [[ $GLM_RETURN == 1 ]]; then
+        [[ $(unit_state here b12x-flare-production.service) == active ]] || die "GLM owner is not active"
+        systemctl --user is-enabled --quiet b12x-flare-production.service || die "GLM owner is not enabled (reboot safety)"
+        glm_healthy || die "GLM /health is not ok"
+    else
+        log "GLM_RETURN=0: GLM is never started; its health checks are skipped"
+    fi
     [[ $(sha256sum "$R/tokenizer.json" | cut -d' ' -f1) == "$TOKENIZER_SHA256" ]] || die "tokenizer digest"
     "$BIN" --version
     log "preflight ok"
@@ -230,8 +235,10 @@ cmd_fence() {
     mkdir "$R/windows/$label" || die "cannot create the window folder"
     peer_probe mkdir -p "$R/windows/$label" || die "cannot create the window folder on the worker"
     STATE="$R/windows/$label"; LABEL=$label
-    systemctl --user show b12x-flare-production.service -p InvocationID --value > "$STATE/glm-invocation-before"
-    [[ -s $STATE/glm-invocation-before ]] || die "no GLM invocation id"
+    if [[ $GLM_RETURN == 1 ]]; then  # only a GLM return compares invocations
+        systemctl --user show b12x-flare-production.service -p InvocationID --value > "$STATE/glm-invocation-before"
+        [[ -n $(tr -d '[:space:]' < "$STATE/glm-invocation-before") ]] || die "no GLM invocation id"
+    fi
     systemctl --user stop dsv41-lil-deadline.timer 2>/dev/null || true
     systemd-run --user --collect --unit dsv41-lil-deadline --on-active="${secs}s" \
         --timer-property=AccuracySec=1s --timer-property=RemainAfterElapse=no \
@@ -243,12 +250,12 @@ cmd_fence() {
     log "fence $label: dead-man restore armed for ${secs}s"
     # From here on GLM is touched: every failure restores at once, still under this lock.
     if ! fence_glm; then
-        log "fence failed; restoring GLM"
+        log "fence failed; running the restore"
         restore_locked fence-failed
         exit 1
     fi
     if ! touch "$STATE/fenced"; then
-        log "could not write the fenced marker; restoring GLM"
+        log "could not write the fenced marker; running the restore"
         restore_locked fence-marker-failed
         exit 1
     fi
@@ -528,6 +535,23 @@ restore_locked() {  # REASON; the caller holds the lock and has bound the window
     systemctl --user stop dsv41-lil-memwatch0.service 2>/dev/null || true
     peer_probe systemctl --user stop dsv41-lil-memwatch1.service 2>/dev/null || true
     release_cache >> "$STATE/controller.log" 2>&1 || log "file cache release failed (continuing)"
+    if [[ $GLM_RETURN != 1 ]]; then  # owner decision: the cluster never loads GLM
+        systemctl --user stop dsv41-lil-deadline.timer 2>/dev/null || true
+        # Close only when the watchdogs and the timer are positively stopped on both nodes.
+        stopped "$(unit_state here dsv41-lil-memwatch0.service)" || problems+=("head watchdog still active")
+        stopped "$(unit_state peer_probe dsv41-lil-memwatch1.service)" || problems+=("worker watchdog not confirmed stopped")
+        stopped "$(unit_state here dsv41-lil-deadline.timer)" || problems+=("dead-man timer still active")
+        if (( ${#problems[@]} )); then
+            log "RESTORE INCOMPLETE: candidate stopped, but ${problems[*]}; window left open"
+            touch "$STATE/restore-incomplete"
+            exit 1
+        fi
+        rm -f "$STATE/fenced" "$LABEL_FILE"
+        touch "$STATE/stopped"
+        [[ -n ${DSV41_IN_SUPERVISE:-} ]] || systemctl --user stop dsv41-lil-supervise.service 2>/dev/null || true
+        log "candidate stopped on both nodes; GLM not started (GLM_RETURN=0); window $LABEL closed ($reason)"
+        return 0
+    fi
     if glm_start; then
         systemctl --user start b12x-flare-tailscale.service || problems+=("proxy did not start")
         systemctl --user start b12x-flare-production-watchdog.timer || problems+=("watchdog timer did not start")
@@ -630,9 +654,9 @@ cmd_keep() {  # the candidate stays serving: disarm the dead-man timer; GLM stay
     stopped "$(unit_state here dsv41-lil-deadline.timer)" || die "dead-man timer still active"
     # Re-check: a breach or the deadline may have fired while the timer was being stopped.
     why=$(keep_blocked)
-    [[ -z $why ]] || die "dead-man timer disarmed but not keeping: $why (the supervisor restores GLM)"
+    [[ -z $why ]] || die "dead-man timer disarmed but not keeping: $why (the supervisor stops the candidate)"
     touch "$STATE/kept"
-    log "window $LABEL kept: candidate stays serving, GLM stays stopped, dead-man timer replaced by the health supervisor; 'window.sh restore' returns GLM"
+    log "window $LABEL kept: candidate stays serving, GLM stays stopped, dead-man timer replaced by the health supervisor; 'window.sh restore' stops it"
 }
 
 worker_unit_state() {  # UNIT -> ActiveState on the worker, bounded in time; "unknown" on any failure
@@ -691,7 +715,7 @@ cmd_supervise() {  # LABEL; once keeping starts, restores GLM T when the candida
             (( health_fails < SUPERVISE_HEALTH_FAILS )) || why="/health failing for $health_fails checks"
         fi
         if [[ -n $why ]]; then
-            log "SUPERVISE: candidate down ($why); restoring GLM T"
+            log "SUPERVISE: candidate down ($why); stopping it$( [[ $GLM_RETURN == 1 ]] && echo " and restoring GLM T")"
             /bin/bash "$SELF" abort "candidate-down" "$label" || log "SUPERVISE: restore did not complete; a person must look"
             exit 0  # never loop on a failed restore
         fi

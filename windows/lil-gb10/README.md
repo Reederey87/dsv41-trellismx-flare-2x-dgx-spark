@@ -8,6 +8,28 @@ or an automatic restore when the candidate fails.
 It is the control arm for the self-built TrellisMX v2 port (TODO W3-1 / W3-23). It is **not** a
 production change: adoption is the owner's decision alone, made after the receipts.
 
+## No-GLM mode (owner decision, 2026-12-26)
+
+The owner's instruction: the cluster serves DeepSeek, and GLM is not loaded in any case. So
+`window.conf` sets `GLM_RETURN=0`. In that mode, wherever this README says "restores GLM T" or "returns
+GLM", read "stops the candidate and closes the window". This covers every case: an abort, a watchdog
+breach, the supervisor, the dead-man timer, a manual `window.sh restore`, and the end of a
+`window.sh window` run. GLM is never started, and the
+cluster is left empty until a person starts the next window. Preflight skips its GLM health
+checks, fence does not record a GLM invocation, and G5 does not apply. The window closes only once
+the candidate, both watchdogs and the dead-man timer are confirmed stopped; otherwise it records
+`restore-incomplete` and stays open for a person.
+
+On the head, GLM's owner unit, watchdog timer and proxy are also disabled, and masked in
+`~/.config/systemd/user.control`. So even an older kit, or a reboot, cannot start GLM. The undo is
+in the workspace STATUS.md. `GLM_RETURN=1` restores the original behaviour. It works only
+after the owner has lifted the mask and re-enabled GLM per that undo, because its preflight
+requires GLM enabled, active and healthy.
+
+Window 2 (`lil-20261226T192228Z`) was started by kit `eca01c4`, from before this mode. Its memory
+watchdogs still call that kit's abort. A breach there stops DeepSeek, fails to start the masked GLM,
+and leaves `restore-incomplete`. Close it with `<new kit>/window.sh restore`.
+
 ## What runs where
 
 | Item | Value |
@@ -163,7 +185,9 @@ and was kept. Its bench receipt holds the C=1 prefill rows for 8K to 64K only.
   restore. Removing `/home/nvidia/dsv41-flare` (about 382 GiB per node at peak: the 191 GiB transfer cache
   plus the 191 GiB assembled core) is a separate step that needs
   the owner's go.
-- **Head reboot during a window:** GLM's owner starts at boot. The supervisor and the head's rank are gone. The worker's
+- **Head reboot during a window:** with `GLM_RETURN=0`, GLM stays masked, so nothing starts at
+  boot; run `window.sh restore` to stop the worker's surviving rank, then start a new window. With
+  `GLM_RETURN=1`: GLM's owner starts at boot. The supervisor and the head's rank are gone. The worker's
   candidate rank ends only if it exits on losing rank 0 (it has no lifetime cap,
   `RANK_MAX_S=infinity`). Until then GLM's own start can fail its memory gate and use up its restart budget,
   so after a head reboot a person runs `window.sh restore`. That confirms the candidate is gone on

@@ -188,6 +188,7 @@ def test_conf_memory_and_supervisor_limits():
     c = conf()
     assert 5 <= float(c["KILL_MEMAVAIL_GIB"]) < float(c["ABORT_MEMAVAIL_GIB"])
     assert int(c["DISK_NEED_GB"]) >= 2 * 191
+    assert c["GLM_RETURN"] == "0"  # owner decision 2026-12-26: never load GLM
     assert int(c["SUPERVISE_RANK_FAILS"]) >= 2 and int(c["SUPERVISE_HEALTH_FAILS"]) > int(c["SUPERVISE_RANK_FAILS"])
     usage = subprocess.run(["bash", str(WINDOW / "window.sh"), "no-such-command"], check=False,
                            capture_output=True, text=True).stderr
