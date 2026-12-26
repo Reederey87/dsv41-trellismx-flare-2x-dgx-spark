@@ -117,18 +117,20 @@ class WorkerFollower:
 
 
 def kill_rank(unit):
+    """SIGKILL the rank; False when systemd did not confirm (the watchdog then exits, and BindsTo stops it)."""
     try:
-        subprocess.run(["systemctl", "--user", "kill", "--signal=KILL", unit], timeout=10, check=False)
+        return subprocess.run(["systemctl", "--user", "kill", "--signal=KILL", unit],
+                              timeout=10, check=False).returncode == 0
     except (OSError, subprocess.SubprocessError):
-        pass
+        return False
 
 
-def queue_abort(window, reason, label):
-    for attempt in range(3):
+def queue_abort(window, reason, label, attempts=3, timeout=30):
+    for attempt in range(attempts):
         unit = f"dsv41-lil-abort-{int(time.time())}-{attempt}"
         try:
             result = subprocess.run(["systemd-run", "--user", "--collect", "--unit", unit, "/bin/bash", window,
-                                     "abort", f"memwatch-{reason}", label], timeout=30, check=False)
+                                     "abort", f"memwatch-{reason}", label], timeout=timeout, check=False)
             if result.returncode == 0:
                 return True
         except (OSError, subprocess.SubprocessError):
@@ -175,6 +177,9 @@ def main():
         except Exception as error:  # noqa: BLE001 - any watchdog fault must fail closed
             reason = f"watchdog-error-{type(error).__name__}"
         record["breach"] = reason
+        killed = kill_rank(args.rank_unit) if reason else None  # act first; receipts can block
+        if reason:
+            record["killed"] = killed
         try:
             output = output or args.out.open("a")
             output.write(json.dumps(record) + "\n")
@@ -182,10 +187,13 @@ def main():
         except OSError:
             pass  # receipts are best effort; protection is not
         if reason:
-            kill_rank(args.rank_unit)
-            print(f"memory watchdog breach: {reason}; killed {args.rank_unit}", flush=True)
-            if head and not queue_abort(args.window, reason, args.label):
-                print("could not queue the abort; the dead-man timer remains unless the window was kept", flush=True)
+            # A failed kill must not keep this watchdog alive: its exit stops the rank via BindsTo.
+            queued = (queue_abort(args.window, reason, args.label, *((3, 30) if killed else (1, 5)))
+                      if head else None)
+            try:
+                print(f"memory watchdog breach: {reason}; kill confirmed={killed}; abort queued={queued}", flush=True)
+            except OSError:
+                pass
             return 2
         seq += 1
         time.sleep(1)

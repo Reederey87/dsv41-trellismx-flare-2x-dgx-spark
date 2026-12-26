@@ -2,7 +2,9 @@
 
 This window brings up the published `local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE`
 GB10 core (gb10 branch, commit `72eace01`, deployment `gb10-tp2-cluster`). It runs on the prebuilt
-Flare v0.7.11 release binary across both Sparks. The window measures the core, then puts GLM T back.
+Flare v0.7.11 release binary across both Sparks. The window measures the core. By owner decision
+(2026-12-26) the candidate then keeps serving, and GLM T comes back only through `window.sh restore`
+or an automatic restore when the candidate fails.
 It is the control arm for the self-built TrellisMX v2 port (TODO W3-1 / W3-23). It is **not** a
 production change: adoption is the owner's decision alone, made after the receipts.
 
@@ -15,7 +17,7 @@ production change: adoption is the owner's decision alone, made after the receip
 | Core | downloaded per rank with `flare download --rank N --tensor-parallel 2` at the pinned revision; each rank serves the cache entry its own download printed, with `--prestaged --tensor-parallel 2 --deployment gb10-tp2-cluster` (Flare's mode for independently acquired rank-local cores) |
 | Trust | publisher profile pinned by sha256; signing key pinned by fingerprint; private `trust.toml` and `config.toml` under the runtime tree (`~/.config/flare` is never read or written) |
 | Serving | rank 0 on the head, rank 1 on the worker, each given its own core path, loopback port 8002, rendezvous on the fabric at port 29810, `--memory-limit -12G --kv-cache-limit memory --embedding-table-storage disk --embedding-table-cache-size 1GiB --max-concurrency 8` (model card settings) |
-| Units | every candidate unit is transient (`dsv41-lil-*`); rank and watchdog units have lifetime cap `RANK_MAX_S` (now `infinity`, see serve), downloads `DOWNLOAD_TIMEOUT_S`; each rank is bound (`BindsTo=`) to its own node's memory watchdog; GLM's owner unit stays enabled, so a head reboot returns to GLM |
+| Units | every candidate unit is transient (`dsv41-lil-*`); rank and watchdog units have lifetime cap `RANK_MAX_S` (now `infinity`, see serve), downloads `DOWNLOAD_TIMEOUT_S`; each rank is bound (`BindsTo=`) to its own node's memory watchdog; GLM's owner unit stays enabled, so a head reboot starts GLM (see the reboot note) |
 
 ## Procedure
 
@@ -27,10 +29,14 @@ production change: adoption is the owner's decision alone, made after the receip
    space, and that no stray candidate process, unit or open window label exists. It also checks
    that GLM is active, enabled and reports `/health` status `ok`, and the tokenizer digest. Any
    probe that fails to answer fails preflight.
-3. The window, launched so a dropped ssh session cannot cut it:
-   `systemd-run --user --collect --unit dsv41-lil-window /bin/bash <kit>/window.sh window`.
-   It fences, downloads, starts, waits for ready, then runs identity, smoke and bench, and restores.
-   Any failed step runs `abort`, which restores GLM T.
+3. The window, in one unit so a dropped ssh session cannot cut it:
+   `systemd-run --user --collect --unit dsv41-lil-serve /bin/bash <kit>/window.sh serve`.
+   With no open window, `serve` fences and starts the downloads itself, then runs the rest (see
+   below). Any failure before `keep` runs `abort`, which restores GLM T.
+   - The separate `fence` and `download` commands are for attended work only: if `download` fails
+     on its own, nothing restores GLM until a person runs `window.sh abort` (or the dead-man timer).
+   - The older measure-and-restore form, `window.sh window` in unit `dsv41-lil-window`, does all of
+     this and then restores GLM T at the end. It is kept only for a window that must end in GLM.
 4. Receipts: `/home/nvidia/dsv41-flare/windows/<label>/` on the head (and the rank-1 and download
    logs on the worker). Copy them redacted into `receipts/` of the working folder.
 
@@ -42,23 +48,43 @@ GLM at once.
 ## Keeping the candidate serving (`serve`)
 
 Owner decision on 2026-12-26: the candidate stays on the cluster after it comes up, so work can
-continue on the serving recipe. GLM T is not restored at the end. For that, run `window.sh serve`
-in place of the rest of `window`, inside its own unit: `systemd-run --user --collect --unit
-dsv41-lil-serve /bin/bash <kit>/window.sh serve`. It runs, in order:
+continue on the serving recipe. GLM T is not restored at the end. `window.sh serve` runs, in order:
 
 1. wait for the downloads, start, wait for ready, identity, smoke;
-2. `keep`: under the lock, confirm both ranks and both watchdogs are active, the API answers, and no
-   abort or dead-man restore is running; then disarm the dead-man timer, check again, mark the window
-   kept, and leave GLM stopped;
-3. the speed smoke.
+2. `keep`, under the lock:
+   - it requires a smoke run that passed for this start;
+   - it starts the health supervisor (unit `dsv41-lil-supervise`);
+   - it confirms that both ranks, both watchdogs and the supervisor are active, that candidate
+     `/health` reports `ok` (parsed as JSON), that GLM is confirmed stopped, and that no abort or
+     dead-man restore is running.
 
-- **Failure handling.** A failure before `keep` still aborts and restores GLM. A benchmark failure
-  after `keep` is only logged, so a working server is not torn down. A memory watchdog breach
-  still kills the rank and restores GLM.
+   It then marks `keeping`, disarms the dead-man timer, checks again, and marks the window `kept`;
+3. the speed smoke (G4).
+
+- **After keep, the health supervisor replaces the dead-man timer.** About every 15 s it checks
+  three things: candidate `/health` (`ok` or `sleeping`), whether the head watchdog's receipt is
+  still advancing, and both rank units (the worker probe is capped at 25 s). The local checks run
+  first, so a hung worker probe cannot hide them. It restores GLM T in any of four cases:
+  - a rank or the head watchdog is down for 2 checks;
+  - `/health` fails for 8 checks in a row, which takes about 2-3 minutes depending on how quickly
+    each probe fails (each failure is logged);
+  - a `keep` stopped after disarming the timer, with nobody holding the lock;
+  - a restore stopped part-way, shown by an `aborting` marker with nobody holding the lock for 3
+    checks.
+
+  A restore on record as incomplete is never retried; it waits for a person. The supervisor
+  exits when the window closes, and after one restore attempt (it never loops on a failed one).
+  A restore started elsewhere also stops it.
+- **Failure handling.** A failure before `keep` aborts and restores GLM. A benchmark failure after
+  `keep` is only logged; if the server really died, the supervisor restores GLM. A memory watchdog
+  breach still kills the rank and restores GLM.
 - **Lifetime.** Rank and watchdog units have no lifetime cap (`RANK_MAX_S=infinity`).
+- **A kept window refuses** `serve`, `start` and `download`, so they cannot tear down the serving
+  candidate. To measure again, run `window.sh bench`.
 - **The window stays open.** `window.sh restore` returns GLM T at any time, through the same safe
-  restore. A head reboot also returns GLM, as described below.
-- **Gate.** G5 is not evaluated until that restore.
+  restore. A head reboot needs that restore by hand (see below).
+- **Gate.** `kept` means G1-G3 passed. G4 is complete only when a full bench receipt exists. G5
+  stays pending until the restore.
 
 ## Pre-registered gate (written before the first window)
 
@@ -73,7 +99,7 @@ dsv41-lil-serve /bin/bash <kit>/window.sh serve`. It runs, in order:
 |---|---|
 | G1 identity | both ranks run the pinned binary (exe sha256); rank 0 serves the core downloaded at revision `72eace01`; the argv equals `window.sh render` |
 | G2 smoke | all required checks pass: model listed, `17*23 = 391`, a streamed answer with usage, a forced tool call with valid arguments. The reasoning check is recorded but does not gate |
-| G3 memory | no watchdog breach on either node (1 s samples): MemAvailable never under 4 GiB, never under 6 GiB for 2 samples in a row, swap growth at most 4 GiB, worker telemetry never missing for 15 s; the lows are recorded |
+| G3 memory | no watchdog breach on either node (1 s samples): MemAvailable never under 4 GiB, never under 6 GiB for 2 samples in a row (window `lil-20261226T174641Z`; later starts use 5 and 7 GiB), swap growth at most 4 GiB, worker telemetry never missing for 15 s; the lows are recorded |
 | G4 speed smoke | the full matrix completes with zero request errors; every prefill is exact-length and cold (0 cached tokens) |
 | G5 restore | GLM T is back through its own unit with a new invocation (its own start smoke passes), `/health` status is `ok`, the proxy and watchdog timer are re-armed, and no `restore-incomplete` marker exists |
 
@@ -86,9 +112,10 @@ not adoption.
 ## Abort and rollback
 
 - **Abort triggers:**
-  - the dead-man timer (8 h, `DEADLINE_S`, or `fence <seconds>`);
+  - the dead-man timer (8 h, `DEADLINE_S`, or `fence <seconds>`), until `keep`;
+  - the health supervisor, after `keep`;
   - a memory watchdog breach (G3 limits);
-  - any failed step;
+  - any failed step before `keep`;
   - a manual `window.sh abort <reason>`.
 
   Every abort is bound to its window label. An abort for a window that is already closed does
@@ -105,13 +132,16 @@ not adoption.
   - starts the proxy and the watchdog timer only once GLM is active;
   - checks `/health` status `ok` and a new GLM invocation.
 
-  Any problem writes `restore-incomplete` and exits non-zero, and a person must look. A deadline
-  abort that fails is not retried automatically.
+  Any problem writes `restore-incomplete` and exits non-zero, and a person must look. After that,
+  no automatic abort (deadline, watchdog, supervisor, failed step) retries the restore; only a
+  manual `window.sh restore` does. This check runs under the lock.
 - Nothing in the GLM tree, its units or its settings is edited. Rollback is therefore just the
-  restore. Removing `/home/nvidia/dsv41-flare` (about 190 GiB per node) is a separate step that needs
+  restore. Removing `/home/nvidia/dsv41-flare` (about 382 GiB per node at peak: the 191 GiB transfer cache
+  plus the 191 GiB assembled core) is a separate step that needs
   the owner's go.
-- **Head reboot during a window:** GLM's owner starts at boot. The worker's candidate rank ends
-  only if it exits on losing rank 0 (it has no lifetime cap, `RANK_MAX_S=infinity`). Until then GLM's own start can fail its memory gate and use up its restart budget,
+- **Head reboot during a window:** GLM's owner starts at boot. The supervisor and the head's rank are gone. The worker's
+  candidate rank ends only if it exits on losing rank 0 (it has no lifetime cap,
+  `RANK_MAX_S=infinity`). Until then GLM's own start can fail its memory gate and use up its restart budget,
   so after a head reboot a person runs `window.sh restore`. That confirms the candidate is gone on
   both nodes, then starts GLM and closes the window. The open window label also makes preflight
   refuse until then.
@@ -121,7 +151,7 @@ not adoption.
 - **Flare #1387:** when Engram tables are read from disk, a slow prefill can trip a hard-coded 120 s
   graph deadline, and the server exits. The fix (#1408) is not in v0.7.11. The reporter used NFS;
   here the tables are on local NVMe. Under `window`, an exit fails G4 and triggers a restore. Under `serve`
-  (after `keep`), it fails G4 without restoring GLM, so a person runs `window.sh restore`.
+  (after `keep`), it fails G4 and the health supervisor restores GLM T.
 - **Flare #1137:** a forced `tool_choice` combined with thinking. Flare serves DeepSeek V4.1 with
   thinking on by default, so the required smoke checks send `reasoning_effort: none`.
 - **Unauthenticated rendezvous:** like GLM T, the two ranks meet on the private point-to-point

@@ -168,3 +168,27 @@ def test_bench_vocabulary_and_prompts_are_deterministic(tmp_path):
     assert 400 not in ids and len(ids) == 400
     assert bench.prompt_ids(ids, 64, [1, "x"]) == bench.prompt_ids(ids, 64, [1, "x"])
     assert bench.prompt_ids(ids, 64, [1, "x"]) != bench.prompt_ids(ids, 64, [1, "y"])
+
+
+def test_memwatch_kill_rank_reports_failure(monkeypatch):
+    memwatch = load("memwatch")
+    monkeypatch.setattr(memwatch.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1))
+    assert memwatch.kill_rank("dsv41-lil-r0") is False
+    monkeypatch.setattr(memwatch.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0))
+    assert memwatch.kill_rank("dsv41-lil-r0") is True
+
+    def boom(*a, **k):
+        raise OSError("no systemctl")
+
+    monkeypatch.setattr(memwatch.subprocess, "run", boom)
+    assert memwatch.kill_rank("dsv41-lil-r0") is False
+
+
+def test_conf_memory_and_supervisor_limits():
+    c = conf()
+    assert 5 <= float(c["KILL_MEMAVAIL_GIB"]) < float(c["ABORT_MEMAVAIL_GIB"])
+    assert int(c["DISK_NEED_GB"]) >= 2 * 191
+    assert int(c["SUPERVISE_RANK_FAILS"]) >= 2 and int(c["SUPERVISE_HEALTH_FAILS"]) > int(c["SUPERVISE_RANK_FAILS"])
+    usage = subprocess.run(["bash", str(WINDOW / "window.sh"), "no-such-command"], check=False,
+                           capture_output=True, text=True).stderr
+    assert "supervise LABEL" in usage and "keep" in usage

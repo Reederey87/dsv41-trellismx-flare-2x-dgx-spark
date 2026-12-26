@@ -8,11 +8,13 @@
 #   window         the whole window, run inside the transient unit dsv41-lil-window:
 #                  fence, download, wait-download, start, wait-ready, identity, smoke, bench, restore;
 #                  any failed step aborts (which restores GLM T)
-#   serve          after fence and download: wait-download, start, wait-ready, identity, smoke,
-#                  keep, bench; run inside dsv41-lil-serve. The candidate stays serving and GLM
+#   serve          (unit dsv41-lil-serve) fence and download when no window is open, then
+#                  wait-download, start, wait-ready, identity, smoke, keep, bench. The candidate stays serving and GLM
 #                  stays stopped. A failed step before keep aborts (which restores GLM T); a failed
 #                  bench after keep is only logged, so a working server is not torn down
-#   keep           disarm the dead-man timer and mark the window kept (candidate stays serving)
+#   keep           start the health supervisor, disarm the dead-man timer, mark the window kept
+#   supervise LABEL  (unit dsv41-lil-supervise) after keep, restore GLM T when a rank, the head
+#                  watchdog or /health stays down; exits when the window closes
 #   fence [SECS]   arm the dead-man restore, disarm the GLM healers, stop GLM T on both ranks
 #   download | wait-download | start | wait-ready | identity | smoke | bench   single steps
 #   stop           stop both candidate ranks and confirm their processes are gone on both nodes
@@ -76,6 +78,7 @@ unit_state() {  # WHERE UNIT -> ActiveState, or "unknown" when it cannot be read
 stopped() { [[ $1 == inactive || $1 == failed ]]; }
 
 lock_wait() { exec 9>"$R/windows/.lock"; flock -w "$1" 9; }
+lock_free() { ( exec 8>"$R/windows/.lock" && flock -n 8 ) 2>/dev/null; }  # nobody holds the lock now
 
 bind_window() {  # [LABEL] -> sets LABEL and STATE; fails if that window is not the open one
     local current=""
@@ -244,13 +247,22 @@ cmd_fence() {
         restore_locked fence-failed
         exit 1
     fi
-    touch "$STATE/fenced"
+    if ! touch "$STATE/fenced"; then
+        log "could not write the fenced marker; restoring GLM"
+        restore_locked fence-marker-failed
+        exit 1
+    fi
     log "GLM stopped on both ranks; healers disarmed"
 }
 
+not_kept() { [[ ! -e $STATE/keeping && ! -e $STATE/kept ]] || die "window $LABEL is kept (candidate serving); refusing $1"; }
+
 cmd_download() {
-    need_window
+    local label
+    need_window; label=$LABEL; not_kept download
     lock_wait 60 || die "another controller command holds the lock"
+    bind_window "$label" || die "window $label closed while waiting for the lock"
+    not_kept download
     [[ -e $STATE/fenced && ! -e $STATE/aborting ]] || die "not fenced, or the window is aborting"
     local rank where
     local args=(download "$REPO" --config "$R/config.toml" --revision "$REVISION"
@@ -284,9 +296,9 @@ cmd_wait_download() {
     local deadline=$((SECONDS + DOWNLOAD_TIMEOUT_S + 120)) r0 r1 r unknown=0 head_gb worker_gb
     while (( SECONDS < deadline )); do
         r0=$(download_result here 0); r1=$(download_result peer_probe 1)
-        head_gb=$(du -s -BG "$R/cores" 2>/dev/null | cut -f1) || head_gb='?'
-        worker_gb=$(peer du -s -BG "$R/cores" 2>/dev/null | cut -f1) || worker_gb='?'
-        log "download rank0=$r0 rank1=$r1 head=$head_gb worker=$worker_gb"
+        head_gb=$(du -s -BG "$R/hf" "$R/cores" 2>/dev/null | awk '{s += $1 + 0} END {print s "G"}') || head_gb='?'
+        worker_gb=$(peer du -s -BG "$R/hf" "$R/cores" 2>/dev/null | awk '{s += $1 + 0} END {print s "G"}') || worker_gb='?'
+        log "download rank0=$r0 rank1=$r1 cache use (hf+cores) head=$head_gb worker=$worker_gb"
         if [[ $r0 == unknown || $r1 == unknown ]]; then
             (( ++unknown < 6 )) || die "download state unreadable 6 times in a row"
         else
@@ -332,8 +344,11 @@ watchdog_argv() {  # RANK -> memwatch argv for that node (one element per line)
 }
 
 cmd_start() {
-    need_window
+    local label
+    need_window; label=$LABEL; not_kept start
     lock_wait 60 || die "another controller command holds the lock"
+    bind_window "$label" || die "window $label closed while waiting for the lock"
+    not_kept start
     [[ -e $STATE/fenced && ! -e $STATE/aborting ]] || die "not fenced, or the window is aborting"
     local core0 core1 out i ok=0 head="" worker=""
     core0=$(core_of here 0); core1=$(core_of peer_probe 1)
@@ -353,6 +368,8 @@ cmd_start() {
     out=$(watchdog_argv 1); mapfile -t w1 <<<"$out"
     printf '%q ' "${argv0[@]}" > "$STATE/argv-0"; printf '%q ' "${argv1[@]}" > "$STATE/argv-1"
     install -m 0644 "$KIT/memwatch.py" "$STATE/memwatch.py"
+    : > "$STATE/memory-0.jsonl"  # a fresh receipt per start, so an old line cannot pass the check below
+    peer_probe truncate -s 0 "$STATE/memory-1.jsonl" || die "could not reset the worker watchdog receipt"
     # shellcheck disable=SC2016  # expanded by the inner bash
     peer_in /bin/bash -c 'cat > "$1.tmp" && mv "$1.tmp" "$1"' _ "$STATE/memwatch.py" < "$KIT/memwatch.py" \
         || die "could not copy the watchdog to the worker"
@@ -366,7 +383,7 @@ cmd_start() {
     for i in $(seq 30); do  # both watchdogs alive and the head sees fresh worker samples
         if [[ $(unit_state here dsv41-lil-memwatch0.service) == active ]] \
             && [[ $(unit_state peer_probe dsv41-lil-memwatch1.service) == active ]] \
-            && grep -q '"worker_fresh": true' <<<"$(tail -n 1 "$STATE/memory-0.jsonl" 2>/dev/null)"; then
+            && grep -q '"worker_fresh": true.*"breach": null' <<<"$(tail -n 1 "$STATE/memory-0.jsonl" 2>/dev/null)"; then
             ok=1; break
         fi
         sleep 1
@@ -440,7 +457,9 @@ cmd_identity() {
 
 cmd_smoke() {
     need_window
+    rm -f "$STATE/smoke-ok"
     /usr/bin/python3 "$KIT/smoke.py" --base "http://127.0.0.1:$API_PORT" --model "$SERVED_NAME" --out "$STATE/smoke.json"
+    touch "$STATE/smoke-ok"
 }
 
 cmd_bench() {
@@ -456,19 +475,27 @@ stop_candidate() {  # 0 only when the candidate is positively gone on both nodes
     peer_probe systemctl --user stop dsv41-lil-r1.service 2>/dev/null || true
     local i
     for i in $(seq 36); do
-        [[ $(procs here "$CANDIDATE") == none && $(procs peer_probe "$CANDIDATE") == none ]] && return 0
+        [[ $(procs here "$CANDIDATE") == none && $(procs peer_probe "$CANDIDATE") == none ]] \
+            && stopped "$(unit_state here dsv41-lil-r0.service)" \
+            && stopped "$(unit_state peer_probe dsv41-lil-r1.service)" && return 0
         sleep 5
     done
     log "candidate not confirmed gone after 180 s; killing its processes"
     pkill -9 -u "$CLUSTER_USER" -f "$CANDIDATE" || true
     peer_probe pkill -9 -u "$CLUSTER_USER" -f "$CANDIDATE" || true
+    systemctl --user stop dsv41-lil-r0.service 2>/dev/null || true
+    peer_probe systemctl --user stop dsv41-lil-r1.service 2>/dev/null || true
     sleep 10
-    [[ $(procs here "$CANDIDATE") == none && $(procs peer_probe "$CANDIDATE") == none ]]
+    [[ $(procs here "$CANDIDATE") == none && $(procs peer_probe "$CANDIDATE") == none ]] \
+        && stopped "$(unit_state here dsv41-lil-r0.service)" \
+        && stopped "$(unit_state peer_probe dsv41-lil-r1.service)"
 }
 
 cmd_stop() {
-    need_window
+    local label
+    need_window; label=$LABEL
     lock_wait 60 || die "another controller command holds the lock"
+    bind_window "$label" || die "window $label closed while waiting for the lock"
     stop_candidate || die "candidate not confirmed gone on both nodes"
     log "candidate stopped on both nodes"
 }
@@ -519,19 +546,28 @@ restore_locked() {  # REASON; the caller holds the lock and has bound the window
     fi
     rm -f "$STATE/fenced" "$LABEL_FILE"
     touch "$STATE/restored"
+    [[ -n ${DSV41_IN_SUPERVISE:-} ]] || systemctl --user stop dsv41-lil-supervise.service 2>/dev/null || true
     log "GLM T restored and healthy; healers re-armed; window $LABEL closed ($reason)"
 }
 
 cmd_restore() {  # REASON [LABEL]
     local reason=$1 label=${2:-}
     if bind_window "$label"; then
+        label=$LABEL  # from here on, only this window (never one opened later)
         touch "$STATE/aborting" 2>/dev/null || true  # stops a queued start from launching ranks
+    elif [[ -z $label ]]; then
+        echo "no open window; nothing to restore ($reason)" >&2
+        return 0
     fi
     mkdir -p "$R/windows"
     lock_wait 7200 || die "lock not acquired in 2 h; restore not attempted"
     if ! bind_window "$label"; then
-        log "no open window${label:+ named $label}; nothing to restore ($reason)"
+        log "no open window named $label; nothing to restore ($reason)"
         return 0
+    fi
+    if [[ $reason == abort-* && -e $STATE/restore-incomplete ]]; then
+        log "$reason: an earlier restore of $LABEL was incomplete; not retrying automatically (a person must look)"
+        exit 1
     fi
     restore_locked "$reason"
 }
@@ -553,7 +589,7 @@ cmd_window() {  # the whole window; launched with systemd-run so a dropped ssh s
 keep_blocked() {  # prints why keeping is not safe now; prints nothing when it is
     local u units
     if [[ -e $STATE/aborting ]]; then echo "the window is aborting"; return; fi
-    for u in dsv41-lil-r0.service dsv41-lil-memwatch0.service; do
+    for u in dsv41-lil-r0.service dsv41-lil-memwatch0.service dsv41-lil-supervise.service; do
         [[ $(unit_state here "$u") == active ]] || { echo "$u is not active"; return; }
     done
     for u in dsv41-lil-r1.service dsv41-lil-memwatch1.service; do
@@ -563,8 +599,16 @@ keep_blocked() {  # prints why keeping is not safe now; prints nothing when it i
     units=$(systemctl --user list-units --plain --no-legend --state=active,activating 'dsv41-lil-abort-*') \
         || { echo "cannot list abort units"; return; }
     [[ -z $units ]] || { echo "an abort is queued"; return; }
-    curl -fsS -m 10 -o /dev/null "http://127.0.0.1:$API_PORT/v1/models" || echo "the API does not answer"
+    glm_stopped || { echo "GLM T is not confirmed stopped"; return; }
+    candidate_healthy || echo "candidate /health is not ok"
 }
+
+candidate_status() {  # -> the /health JSON status, or "down" (transport or HTTP error) or "bad" (not that JSON)
+    local out
+    out=$(curl -fsS -m 10 "http://127.0.0.1:$API_PORT/health" 2>/dev/null) || { echo down; return; }
+    /usr/bin/python3 -c 'import json, sys; print(json.loads(sys.argv[1])["status"])' "$out" 2>/dev/null || echo bad
+}
+candidate_healthy() { [[ $(candidate_status) == ok ]]; }
 
 cmd_keep() {  # the candidate stays serving: disarm the dead-man timer; GLM stays stopped
     local why
@@ -572,25 +616,103 @@ cmd_keep() {  # the candidate stays serving: disarm the dead-man timer; GLM stay
     lock_wait 60 || die "another controller command holds the lock"
     bind_window "$LABEL" || die "the window closed"
     [[ -e $STATE/started ]] || die "candidate not started"
+    [[ $STATE/smoke-ok -nt $STATE/started ]] || die "no passing smoke for this start"
+    # The health supervisor takes over from the dead-man timer, so it must be up first.
+    if [[ $(unit_state here dsv41-lil-supervise.service) != active ]]; then
+        systemd-run --user --collect --unit dsv41-lil-supervise -p Restart=on-failure -p RestartSec=10 \
+            /bin/bash "$SELF" supervise "$LABEL" \
+            || die "could not start the health supervisor"
+        sleep 2
+    fi
     why=$(keep_blocked); [[ -z $why ]] || die "not keeping: $why"
+    touch "$STATE/keeping" || die "cannot write the keeping marker"
     systemctl --user stop dsv41-lil-deadline.timer || die "could not disarm the dead-man timer"
     stopped "$(unit_state here dsv41-lil-deadline.timer)" || die "dead-man timer still active"
     # Re-check: a breach or the deadline may have fired while the timer was being stopped.
     why=$(keep_blocked)
-    [[ -z $why ]] || die "dead-man timer disarmed but not keeping: $why (serve aborts; run by hand: window.sh abort keep-failed)"
+    [[ -z $why ]] || die "dead-man timer disarmed but not keeping: $why (the supervisor restores GLM)"
     touch "$STATE/kept"
-    log "window $LABEL kept: candidate stays serving, GLM stays stopped, dead-man timer disarmed; 'window.sh restore' returns GLM"
+    log "window $LABEL kept: candidate stays serving, GLM stays stopped, dead-man timer replaced by the health supervisor; 'window.sh restore' returns GLM"
+}
+
+worker_unit_state() {  # UNIT -> ActiveState on the worker, bounded in time; "unknown" on any failure
+    local out
+    out=$(timeout 25 "${SSH_IN[@]}" -n "$WORKER" "systemctl --user show $1 -p ActiveState --value" 2>/dev/null) \
+        && [[ -n $out ]] || out=unknown
+    echo "$out"
+}
+
+cmd_supervise() {  # LABEL; once keeping starts, restores GLM T when the candidate is down
+    local label=${1:-} cur rank_fails=0 health_fails=0 keep_fails=0 orphan_fails=0 s age h why
+    [[ $label =~ ^lil-[0-9]{8}T[0-9]{6}Z$ ]] || die "supervise needs the window label"
+    LABEL=$label; STATE="$R/windows/$label"
+    export DSV41_IN_SUPERVISE=1  # restore then leaves this unit to exit by itself
+    log "health supervisor up for $label (acts once the window is being kept)"
+    while :; do
+        # Only a confirmed close (label gone or replaced) ends supervision; a failed read is retried.
+        [[ -e $LABEL_FILE ]] || break
+        if ! cur=$(cat "$LABEL_FILE" 2>/dev/null); then sleep "$SUPERVISE_EVERY_S"; continue; fi
+        [[ $cur == "$label" ]] || break
+        why=""
+        if [[ -e $STATE/aborting ]]; then
+            # A restore owns the window. If nobody holds the lock for 3 checks and no restore failed
+            # on record, that restore died part-way: run one. A recorded failure waits for a person.
+            if [[ ! -e $STATE/restore-incomplete ]] && lock_free; then
+                orphan_fails=$((orphan_fails + 1))
+            else
+                orphan_fails=0
+            fi
+            (( orphan_fails < 3 )) || why="a restore stopped part-way (aborting marker, lock free)"
+        elif [[ -e $STATE/keeping || -e $STATE/kept ]]; then
+            orphan_fails=0
+            # Local checks first, so a hung worker probe cannot hide them.
+            age=$(( $(date +%s) - $(stat -c %Y "$STATE/memory-0.jsonl" 2>/dev/null || echo 0) ))
+            h=$(candidate_status)
+            s="$(unit_state here dsv41-lil-r0.service) $(worker_unit_state dsv41-lil-r1.service)"
+            # A keep that died after disarming the timer: no serve unit and nobody holding the lock.
+            if [[ ! -e $STATE/kept ]] && ! systemctl --user is-active --quiet dsv41-lil-serve.service && lock_free; then
+                keep_fails=$((keep_fails + 1))
+            else
+                keep_fails=0
+            fi
+            if [[ $s =~ inactive|failed ]] || (( age > 30 || age < -60 )); then
+                rank_fails=$((rank_fails + 1))
+            elif [[ $s == "active active" ]]; then
+                rank_fails=0
+            fi
+            if [[ $h == ok || $h == sleeping ]]; then
+                health_fails=0
+            else
+                health_fails=$((health_fails + 1))
+                log "supervisor: /health $h ($health_fails of $SUPERVISE_HEALTH_FAILS)"
+            fi
+            (( keep_fails < 2 )) || why="keep interrupted after the dead-man timer was disarmed"
+            (( rank_fails < SUPERVISE_RANK_FAILS )) || why="rank or watchdog down (ranks: $s, receipt age ${age}s)"
+            (( health_fails < SUPERVISE_HEALTH_FAILS )) || why="/health failing for $health_fails checks"
+        fi
+        if [[ -n $why ]]; then
+            log "SUPERVISE: candidate down ($why); restoring GLM T"
+            /bin/bash "$SELF" abort "candidate-down" "$label" || log "SUPERVISE: restore did not complete; a person must look"
+            exit 0  # never loop on a failed restore
+        fi
+        sleep "$SUPERVISE_EVERY_S"
+    done
+    log "health supervisor: window $label is closed; exiting"
 }
 
 cmd_serve() {  # the rest of a fenced, downloading window, ending in keep instead of restore
-    local step
+    local step steps=(wait-download start wait-ready identity smoke keep)
     export DSV41_IN_WINDOW=1
+    if ! bind_window; then  # no open window: this controller owns the fence and the downloads too
+        cmd_fence
+        exec 9>&-
+        steps=(download "${steps[@]}")
+    fi
     need_window
     [[ -e $STATE/fenced ]] || die "not fenced"
-    for step in wait-download start wait-ready identity smoke keep; do
+    [[ ! -e $STATE/keeping && ! -e $STATE/kept ]] || die "window $LABEL is already kept; run 'window.sh bench' to measure again"
+    for step in "${steps[@]}"; do
         if ! /bin/bash "$SELF" "$step"; then
-            # A restore that already failed is not retried automatically (a person must look).
-            [[ -e $STATE/restore-incomplete ]] && { log "step $step failed after an incomplete restore; not retrying"; exit 1; }
             /bin/bash "$SELF" abort "step-$step-failed" "$LABEL"
             exit 1
         fi
@@ -605,6 +727,7 @@ case "${1:-}" in
     window) cmd_window ;;
     serve) cmd_serve ;;
     keep) cmd_keep ;;
+    supervise) cmd_supervise "${2:-}" ;;
     fence) cmd_fence "${2:-}" ;;
     download) cmd_download ;;
     wait-download) cmd_wait_download ;;
@@ -617,5 +740,5 @@ case "${1:-}" in
     restore) cmd_restore manual ;;
     abort) log "ABORT: ${2:-unspecified}"; cmd_restore "abort-${2:-unspecified}" "${3:-}" ;;
     render) shift; render "$@" ;;
-    *) echo "usage: window.sh {install|preflight|window|serve|keep|fence [SECS]|download|wait-download|start|wait-ready|identity|smoke|bench|stop|restore|abort REASON [LABEL]|render RANK CORE}" >&2; exit 2 ;;
+    *) echo "usage: window.sh {install|preflight|window|serve|keep|supervise LABEL|fence [SECS]|download|wait-download|start|wait-ready|identity|smoke|bench|stop|restore|abort REASON [LABEL]|render RANK CORE}" >&2; exit 2 ;;
 esac

@@ -8,6 +8,7 @@ not make an adoption decision.
 """
 import argparse
 import hashlib
+import http.client
 import itertools
 import json
 import random
@@ -156,7 +157,7 @@ def main():
                 with urllib.request.urlopen(args.base + "/metrics", timeout=10) as response:
                     raw = response.read().decode()
                 return parse_counters(raw, "flare"), parse_per_position(raw)
-            except (OSError, ValueError) as error:  # e.g. a core without speculation has no draft counters
+            except (OSError, ValueError, http.client.HTTPException) as error:  # e.g. no draft counters
                 return {"unavailable": str(error)}, {}
 
         def speculative(before, after):
