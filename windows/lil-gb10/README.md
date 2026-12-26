@@ -2,11 +2,10 @@
 
 This window brings up the published `local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE`
 GB10 core (gb10 branch, commit `72eace01`, deployment `gb10-tp2-cluster`). It runs on the prebuilt
-Flare v0.7.11 release binary across both Sparks. The window measures the core. By owner decision
-(2026-12-26) the candidate then keeps serving, and GLM T comes back only through `window.sh restore`
-or an automatic restore when the candidate fails.
-It is the control arm for the self-built TrellisMX v2 port (TODO W3-1 / W3-23). It is **not** a
-production change: adoption is the owner's decision alone, made after the receipts.
+Flare v0.7.11 release binary across both Sparks. It began as the control arm for the self-built
+TrellisMX v2 port (TODO W3-1 / W3-23). On 2026-12-26 the owner made it the cluster's production
+recipe: it keeps serving, GLM is never loaded, and the production watchdog (below) starts it at boot
+and after a failure.
 
 ## No-GLM mode (owner decision, 2026-12-26)
 
@@ -14,11 +13,12 @@ The owner's instruction: the cluster serves DeepSeek, and GLM is not loaded in a
 `window.conf` sets `GLM_RETURN=0`. In that mode, wherever this README says "restores GLM T" or "returns
 GLM", read "stops the candidate and closes the window". This covers every case: an abort, a watchdog
 breach, the supervisor, the dead-man timer, a manual `window.sh restore`, and the end of a
-`window.sh window` run. GLM is never started, and the
-cluster is left empty until a person starts the next window. Preflight skips its GLM health
+`window.sh window` run. GLM is never started. The cluster stays empty until the production watchdog
+starts the recipe again, or a person starts the next window. Preflight skips its GLM health
 checks, fence does not record a GLM invocation, and G5 does not apply. The window closes only once
 the candidate, both watchdogs and the dead-man timer are confirmed stopped; otherwise it records
-`restore-incomplete` and stays open for a person.
+`restore-incomplete` and stays open. With production armed, the watchdog retries that close up to
+three times once the worker answers; after that, a person must look.
 
 On the head, GLM's owner unit, watchdog timer and proxy are also disabled, and masked in
 `~/.config/systemd/user.control`. So even an older kit, or a reboot, cannot start GLM. The undo is
@@ -28,7 +28,8 @@ requires GLM enabled, active and healthy.
 
 Window 2 (`lil-20261226T192228Z`) was started by kit `eca01c4`, from before this mode. Its memory
 watchdogs still call that kit's abort. A breach there stops DeepSeek, fails to start the masked GLM,
-and leaves `restore-incomplete`. Close it with `<new kit>/window.sh restore`.
+and leaves `restore-incomplete`; the production watchdog then retries the close (below). The cutover
+to production closes window 2 with the new kit's `window.sh restore`.
 
 ## What runs where
 
@@ -39,7 +40,7 @@ and leaves `restore-incomplete`. Close it with `<new kit>/window.sh restore`.
 | Core | downloaded per rank with `flare download --rank N --tensor-parallel 2` at the pinned revision; each rank serves the cache entry its own download printed, with `--prestaged --tensor-parallel 2 --deployment gb10-tp2-cluster` (Flare's mode for independently acquired rank-local cores) |
 | Trust | publisher profile pinned by sha256; signing key pinned by fingerprint; private `trust.toml` and `config.toml` under the runtime tree (`~/.config/flare` is never read or written) |
 | Serving | rank 0 on the head, rank 1 on the worker, each given its own core path, loopback port 8002, rendezvous on the fabric at port 29810, `--memory-limit -10G` (window 2; the model card's `-12G` in window 1) `--kv-cache-limit memory --embedding-table-storage disk --embedding-table-cache-size 1GiB --max-concurrency 8` (model card settings) |
-| Units | every candidate unit is transient (`dsv41-lil-*`); rank and watchdog units have lifetime cap `RANK_MAX_S` (now `infinity`, see serve), downloads `DOWNLOAD_TIMEOUT_S`; each rank is bound (`BindsTo=`) to its own node's memory watchdog; GLM's owner unit stays enabled, so a head reboot starts GLM (see the reboot note) |
+| Units | every candidate unit is transient (`dsv41-lil-*`); rank and watchdog units have lifetime cap `RANK_MAX_S` (now `infinity`, see serve), downloads `DOWNLOAD_TIMEOUT_S`; each rank is bound (`BindsTo=`) to its own node's memory watchdog. The only persistent units are the production watchdog timer and service on the head (`window.sh arm`); GLM's units are masked |
 
 ## Procedure
 
@@ -94,7 +95,8 @@ continue on the serving recipe. GLM T is not restored at the end. `window.sh ser
   - a restore stopped part-way, shown by an `aborting` marker with nobody holding the lock for 3
     checks.
 
-  A restore on record as incomplete is never retried; it waits for a person. The supervisor
+  An abort never retries a restore on record as incomplete; only the production watchdog's bounded
+  close (three times per window) or a person does. The supervisor
   exits when the window closes, and after one restore attempt (it never loops on a failed one).
   A restore started elsewhere also stops it.
 - **Failure handling.** A failure before `keep` aborts and restores GLM. A benchmark failure after
@@ -103,10 +105,60 @@ continue on the serving recipe. GLM T is not restored at the end. `window.sh ser
 - **Lifetime.** Rank and watchdog units have no lifetime cap (`RANK_MAX_S=infinity`).
 - **A kept window refuses** `serve`, `start` and `download`, so they cannot tear down the serving
   candidate. To measure again, run `window.sh bench`.
-- **The window stays open.** `window.sh restore` returns GLM T at any time, through the same safe
-  restore. A head reboot needs that restore by hand (see below).
+- **The window stays open.** `window.sh restore` stops the candidate at any time, through the same
+  safe restore. With production armed (next section), a reboot is handled by the watchdog.
 - **Gate.** `kept` means G1-G3 passed. G4 is complete only when a full bench receipt exists. G5
   stays pending until the restore.
+
+## Production: start at boot, recover after a failure (owner request 2026-12-26)
+
+`window.sh arm`, run once from a staged kit as `nvidia` on the head, checks that linger is on for
+`nvidia` on both nodes. It then installs two persistent user units pinned to that kit (`window.sh units`
+prints them) and enables the timer. On a host that has been up more than 180 s, enabling runs a
+first check at once.
+
+- `dsv41-watchdog.timer` runs the check 180 s after the user manager starts. With linger, that is
+  boot, with no login. Later checks run 120 s after each one ends.
+- `dsv41-watchdog.service` runs `window.sh watchdog` once. The check is short and never stops
+  anything itself: every close runs in its own `dsv41-lil-abort-watchdog-*` unit, capped at
+  `CLOSE_MAX_S` (2 h). A close killed at the cap leaves its window marked aborting, so the next
+  check closes it again. It decides nothing while a serve or any close (`dsv41-lil-abort-*`, the memory
+  watchdog's too) runs, while another command holds the lock, or while the worker is unreachable.
+  Then, in this order:
+  - **incomplete restore:** retried up to `AUTO_CLOSE_RETRIES` (3) times per window, counted by the
+    close itself under the lock. GLM is never started, so a retry only stops the candidate and
+    confirms it gone. This covers a worker reboot:
+    the head's memory watchdog aborts, the restore cannot reach the worker and stops incomplete, and
+    the retry finishes once the worker is back. After the retries: ATTENTION, a person must look.
+  - **orphaned restore** (the window is marked aborting, but no close and no lock holder): closed again.
+  - **window from an earlier boot** (the fence records the boot id; an older kit's window is dated by
+    its `fenced` marker): closed.
+  - **kept window of this boot:** if its supervisor is gone, it is restarted. The watchdog never judges
+    a kept window's health; the supervisor's thresholds do (two rank checks, eight `/health` checks).
+  - **automatic window of this boot whose serve unit is gone:** closed.
+  - **window opened by hand in this boot:** left alone.
+  - **no open window:** a preflight of both nodes. It checks the pinned binary and publisher
+    profile, `vm.min_free_kbytes`, disk, no stray candidate process, and the same kernel, driver and
+    config on both. A failure logs ATTENTION and waits. Then the start budget, then `serve --auto`
+    in the `dsv41-lil-serve` unit.
+- `serve --auto` always fences, so it refuses an open window under the lock. It is the same path as `serve`: fence, start, readiness,
+  identity, smoke, keep. Its fence marks the window `auto`, under the lock and before the label is
+  published, and refuses when production is disarmed. It resolves the core with `--offline` from
+  the local cache (no Hugging Face at boot) and skips the bench.
+- **Start budget:** at most `AUTO_STARTS_MAX` (3) automatic starts in any `AUTO_START_WINDOW_S`
+  (6 h), counted in `windows/auto-starts`. A start is recorded before its unit is launched, and
+  nothing launches if the record cannot be written; a failed launch still counts. Future and
+  malformed lines count. When the budget is spent, the watchdog logs ATTENTION and starts again
+  only after the oldest start is more than 6 h old.
+- **Logs:** `windows/watchdog.log` and the journal, one line per change of state.
+- **Stopping production on purpose:** `window.sh disarm`, then `window.sh restore`. Disarm waits for
+  a running check, then takes the lock once. So an automatic start has either published its window
+  (restore then stops it) or will refuse at its fence. `window.sh arm` turns production back on.
+- **Before any manual window** (a bench, a treatment): `window.sh disarm` first; after it,
+  `window.sh arm` from the kit that should serve.
+- **Upgrading the kit:** stage the new kit and run its `window.sh arm`. That re-pins the units and
+  waits for a running check of the old kit. Then run `window.sh restore`; the watchdog starts the new
+  kit at its next check, within about two minutes.
 
 ## Pre-registered gate (written before the first window)
 
@@ -178,15 +230,17 @@ and was kept. Its bench receipt holds the C=1 prefill rows for 8K to 64K only.
   - starts the proxy and the watchdog timer only once GLM is active;
   - checks `/health` status `ok` and a new GLM invocation.
 
-  Any problem writes `restore-incomplete` and exits non-zero, and a person must look. After that,
-  no automatic abort (deadline, watchdog, supervisor, failed step) retries the restore; only a
-  manual `window.sh restore` does. This check runs under the lock.
+  Any problem writes `restore-incomplete` and exits non-zero. After that, no automatic abort
+  (deadline, memory watchdog, supervisor, failed step) retries the restore. Only a manual
+  `window.sh restore` does, or, with production armed, the watchdog's close (at most
+  `AUTO_CLOSE_RETRIES` times per window, counted under the lock). This check runs under the lock.
 - Nothing in the GLM tree, its units or its settings is edited. Rollback is therefore just the
   restore. Removing `/home/nvidia/dsv41-flare` (about 382 GiB per node at peak: the 191 GiB transfer cache
   plus the 191 GiB assembled core) is a separate step that needs
   the owner's go.
-- **Head reboot during a window:** with `GLM_RETURN=0`, GLM stays masked, so nothing starts at
-  boot; run `window.sh restore` to stop the worker's surviving rank, then start a new window. With
+- **Head reboot during a window:** with `GLM_RETURN=0` and production armed, the watchdog closes the
+  stale window and starts the recipe again (next section). Without production armed, nothing starts
+  at boot; run `window.sh restore` to stop the worker's surviving rank, then start a new window. With
   `GLM_RETURN=1`: GLM's owner starts at boot. The supervisor and the head's rank are gone. The worker's
   candidate rank ends only if it exits on losing rank 0 (it has no lifetime cap,
   `RANK_MAX_S=infinity`). Until then GLM's own start can fail its memory gate and use up its restart budget,

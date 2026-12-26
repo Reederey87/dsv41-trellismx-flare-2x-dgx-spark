@@ -217,3 +217,89 @@ def test_bench_reads_server_cap(monkeypatch):
     assert bench.server_cap("http://x", "missing") is None
     monkeypatch.setattr(bench.urllib.request, "urlopen", lambda *a, **k: Reply({"data": [{"id": "m"}]}))
     assert bench.server_cap("http://x", "m") is None
+
+
+def test_watchdog_units_are_pinned_and_enabled_for_boot():
+    out = subprocess.run(["bash", str(WINDOW / "window.sh"), "units"], check=True, capture_output=True,
+                         text=True).stdout
+    timer, service = out.split("\n\n[Unit]")
+    c = conf()
+    assert f"OnStartupSec={c['WATCHDOG_BOOT_S']}s" in timer
+    assert f"OnUnitInactiveSec={c['WATCHDOG_EVERY_S']}s" in timer
+    assert "WantedBy=timers.target" in timer and "Unit=dsv41-watchdog.service" in timer
+    assert "Type=oneshot" in service and "Restart" not in service
+    assert f"ExecStart=/bin/bash {WINDOW / 'window.sh'} watchdog" in service
+    assert f"TimeoutStartSec={c['WATCHDOG_TIMEOUT_S']}s" in service
+    # Closes run in their own units, so a check stays short; budgets are positive.
+    assert 60 <= int(c["WATCHDOG_TIMEOUT_S"]) <= 900
+    assert int(c["AUTO_STARTS_MAX"]) >= 1 and int(c["AUTO_CLOSE_RETRIES"]) >= 1
+
+
+def test_serve_rejects_unknown_option():
+    for args in (["--bench"], ["--auto", "extra"]):
+        r = subprocess.run(["bash", str(WINDOW / "window.sh"), "serve", *args], check=False,
+                           capture_output=True, text=True)
+        assert r.returncode != 0 and "only --auto" in r.stderr
+
+
+@pytest.mark.parametrize("args", [[], ["Bad", "lil-20261226T192228Z"], ["stale", "current"]])
+def test_close_validates_reason_and_label(args):
+    r = subprocess.run(["bash", str(WINDOW / "window.sh"), "close", *args], check=False, capture_output=True,
+                       text=True)
+    assert r.returncode != 0 and "reason and a window label" in r.stderr
+
+
+def test_arm_refuses_a_checkout():
+    r = subprocess.run(["bash", str(WINDOW / "window.sh"), "arm"], check=False, capture_output=True, text=True,
+                       env={**os.environ, "HOME": "/nonexistent"})
+    assert r.returncode != 0 and "staged kit" in r.stderr
+
+
+def ledger_fn(tmp_path: Path, script: str) -> subprocess.CompletedProcess:
+    """Run the controller's own ledger functions (extracted verbatim) against a temporary runtime tree."""
+    src = (WINDOW / "window.sh").read_text()
+    fns = []
+    for name in ("auto_starts", "reserve_start", "append_line", "close_retries"):
+        start = src.index(f"{name}() {{")
+        fns.append(src[start:src.index("\n}\n", start) + 3])
+    (tmp_path / "windows").mkdir(exist_ok=True)
+    body = "set -euo pipefail\n" + "".join(fns) + script
+    return subprocess.run(["bash", "-c", body], check=False, capture_output=True, text=True,
+                          env={**os.environ, "R": str(tmp_path), "STATE": str(tmp_path / "state"),
+                               "AUTO_START_WINDOW_S": "21600"})
+
+
+def test_start_budget_counts_recent_future_and_malformed(tmp_path):
+    import time
+    now = int(time.time())
+    (tmp_path / "windows").mkdir()
+    (tmp_path / "windows" / "auto-starts").write_text(f"{now - 30000}\n{now - 100}\n{now + 5000}\ngarbage\n")
+    assert ledger_fn(tmp_path, "auto_starts").stdout.strip() == "3"
+
+
+def test_reserve_start_repairs_an_unterminated_line(tmp_path):
+    import time
+    now = int(time.time())
+    (tmp_path / "windows").mkdir()
+    (tmp_path / "windows" / "auto-starts").write_text(f"{now - 10}")  # no newline
+    r = ledger_fn(tmp_path, "reserve_start && auto_starts")
+    assert r.returncode == 0 and r.stdout.strip() == "2"
+    assert (tmp_path / "windows" / "auto-starts").read_text().count("\n") == 2
+
+
+def test_reserve_start_fails_closed_on_an_unwritable_ledger(tmp_path):
+    (tmp_path / "windows").mkdir()
+    ledger = tmp_path / "windows" / "auto-starts"
+    ledger.write_text("")
+    ledger.chmod(0o400)
+    try:
+        assert ledger_fn(tmp_path, "reserve_start").returncode != 0
+    finally:
+        ledger.chmod(0o600)
+
+
+def test_close_retries_counts_lines_and_reads_missing_as_zero(tmp_path):
+    assert ledger_fn(tmp_path, "close_retries").stdout.strip() == "0"
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "close-retries").write_text("1\n2\n")
+    assert ledger_fn(tmp_path, "close_retries").stdout.strip() == "2"
