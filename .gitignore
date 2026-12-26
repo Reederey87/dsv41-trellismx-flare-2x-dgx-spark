@@ -1,0 +1,31 @@
+# Agent and planning files stay local
+CLAUDE.md
+AGENTS.md
+.claude/
+.factory/
+.mcp.json
+spec/
+
+# Secrets: token files, keys, env files
+.env
+.env.*
+*.env
+*.token
+*token-file*
+*.key
+*.pem
+
+# Model weights, pickles and large artifacts never go into Git
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.gguf
+
+# Local state
+local/
+.vendor/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

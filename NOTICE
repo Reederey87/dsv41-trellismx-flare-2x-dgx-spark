@@ -1,0 +1,10 @@
+DeepSeek-V4.1-Flash-1214 TrellisMX v2 on 2x DGX Spark (Flare)
+Copyright 2026 Reederey87
+
+This kit adapts work from these projects. Their licences and notices apply to the parts taken
+from them:
+
+- TrellisMX-v2 (brandonmmusic-max/TrellisMX-v2) - Apache-2.0
+- NVIDIA Hyperflare inference engine (Flare) and its recipes - Apache-2.0
+- FlashInfer - Apache-2.0
+- DeepSeek-V4.1-Flash-1214 model weights (deepseek-ai) - MIT
