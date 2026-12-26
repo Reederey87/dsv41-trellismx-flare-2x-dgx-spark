@@ -15,7 +15,7 @@ production change: adoption is the owner's decision alone, made after the receip
 | Core | downloaded per rank with `flare download --rank N --tensor-parallel 2` at the pinned revision; each rank serves the cache entry its own download printed, with `--prestaged --tensor-parallel 2 --deployment gb10-tp2-cluster` (Flare's mode for independently acquired rank-local cores) |
 | Trust | publisher profile pinned by sha256; signing key pinned by fingerprint; private `trust.toml` and `config.toml` under the runtime tree (`~/.config/flare` is never read or written) |
 | Serving | rank 0 on the head, rank 1 on the worker, each given its own core path, loopback port 8002, rendezvous on the fabric at port 29810, `--memory-limit -12G --kv-cache-limit memory --embedding-table-storage disk --embedding-table-cache-size 1GiB --max-concurrency 8` (model card settings) |
-| Units | every candidate unit is transient (`dsv41-lil-*`) and capped at `DEADLINE_S`; each rank is bound (`BindsTo=`) to its own node's memory watchdog; GLM's owner unit stays enabled, so a head reboot returns to GLM |
+| Units | every candidate unit is transient (`dsv41-lil-*`); rank and watchdog units have lifetime cap `RANK_MAX_S` (now `infinity`, see serve), downloads `DOWNLOAD_TIMEOUT_S`; each rank is bound (`BindsTo=`) to its own node's memory watchdog; GLM's owner unit stays enabled, so a head reboot returns to GLM |
 
 ## Procedure
 
@@ -38,6 +38,27 @@ Fence order, all under one lock: arm the dead-man timer, publish the window labe
 healers (watchdog timer and service, tailscale proxy), then stop the GLM owner. Both GLM ranks
 must be positively confirmed gone on both nodes. Any failure from the first stop onward restores
 GLM at once.
+
+## Keeping the candidate serving (`serve`)
+
+Owner decision on 2026-12-26: the candidate stays on the cluster after it comes up, so work can
+continue on the serving recipe. GLM T is not restored at the end. For that, run `window.sh serve`
+in place of the rest of `window`, inside its own unit: `systemd-run --user --collect --unit
+dsv41-lil-serve /bin/bash <kit>/window.sh serve`. It runs, in order:
+
+1. wait for the downloads, start, wait for ready, identity, smoke;
+2. `keep`: under the lock, confirm both ranks and both watchdogs are active, the API answers, and no
+   abort or dead-man restore is running; then disarm the dead-man timer, check again, mark the window
+   kept, and leave GLM stopped;
+3. the speed smoke.
+
+- **Failure handling.** A failure before `keep` still aborts and restores GLM. A benchmark failure
+  after `keep` is only logged, so a working server is not torn down. A memory watchdog breach
+  still kills the rank and restores GLM.
+- **Lifetime.** Rank and watchdog units have no lifetime cap (`RANK_MAX_S=infinity`).
+- **The window stays open.** `window.sh restore` returns GLM T at any time, through the same safe
+  restore. A head reboot also returns GLM, as described below.
+- **Gate.** G5 is not evaluated until that restore.
 
 ## Pre-registered gate (written before the first window)
 
@@ -90,8 +111,7 @@ not adoption.
   restore. Removing `/home/nvidia/dsv41-flare` (about 190 GiB per node) is a separate step that needs
   the owner's go.
 - **Head reboot during a window:** GLM's owner starts at boot. The worker's candidate rank ends
-  at its lifetime cap (`DEADLINE_S`) at the latest, or sooner if it exits on
-  losing rank 0. Until then GLM's own start can fail its memory gate and use up its restart budget,
+  only if it exits on losing rank 0 (it has no lifetime cap, `RANK_MAX_S=infinity`). Until then GLM's own start can fail its memory gate and use up its restart budget,
   so after a head reboot a person runs `window.sh restore`. That confirms the candidate is gone on
   both nodes, then starts GLM and closes the window. The open window label also makes preflight
   refuse until then.
@@ -100,7 +120,8 @@ not adoption.
 
 - **Flare #1387:** when Engram tables are read from disk, a slow prefill can trip a hard-coded 120 s
   graph deadline, and the server exits. The fix (#1408) is not in v0.7.11. The reporter used NFS;
-  here the tables are on local NVMe. An exit fails G4 and triggers a restore.
+  here the tables are on local NVMe. Under `window`, an exit fails G4 and triggers a restore. Under `serve`
+  (after `keep`), it fails G4 without restoring GLM, so a person runs `window.sh restore`.
 - **Flare #1137:** a forced `tool_choice` combined with thinking. Flare serves DeepSeek V4.1 with
   thinking on by default, so the required smoke checks send `reasoning_effort: none`.
 - **Unauthenticated rendezvous:** like GLM T, the two ranks meet on the private point-to-point

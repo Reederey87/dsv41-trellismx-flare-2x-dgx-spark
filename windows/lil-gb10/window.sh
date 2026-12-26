@@ -8,6 +8,11 @@
 #   window         the whole window, run inside the transient unit dsv41-lil-window:
 #                  fence, download, wait-download, start, wait-ready, identity, smoke, bench, restore;
 #                  any failed step aborts (which restores GLM T)
+#   serve          after fence and download: wait-download, start, wait-ready, identity, smoke,
+#                  keep, bench; run inside dsv41-lil-serve. The candidate stays serving and GLM
+#                  stays stopped. A failed step before keep aborts (which restores GLM T); a failed
+#                  bench after keep is only logged, so a working server is not torn down
+#   keep           disarm the dead-man timer and mark the window kept (candidate stays serving)
 #   fence [SECS]   arm the dead-man restore, disarm the GLM healers, stop GLM T on both ranks
 #   download | wait-download | start | wait-ready | identity | smoke | bench   single steps
 #   stop           stop both candidate ranks and confirm their processes are gone on both nodes
@@ -17,9 +22,9 @@
 #
 # Safety model: one flock serialises every state change and is held through the whole fence and
 # restore. Restore never starts GLM until the candidate is confirmed gone on both nodes. Each
-# rank is bound (BindsTo) to its own node's memory watchdog and capped at DEADLINE_S, so it
-# cannot outlive the watchdog or the window. GLM's owner unit stays enabled, so a reboot of the
-# head returns to GLM; the worker rank then ends with its watchdog or its lifetime cap.
+# rank is bound (BindsTo) to its own node's memory watchdog and capped at RANK_MAX_S, so it
+# cannot outlive the watchdog. GLM's owner unit stays enabled, so a reboot of the
+# head starts GLM; the worker rank may outlive it (RANK_MAX_S=infinity), so run `window.sh restore`.
 set -euo pipefail
 KIT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SELF="$KIT/window.sh"
@@ -351,10 +356,10 @@ cmd_start() {
     # shellcheck disable=SC2016  # expanded by the inner bash
     peer_in /bin/bash -c 'cat > "$1.tmp" && mv "$1.tmp" "$1"' _ "$STATE/memwatch.py" < "$KIT/memwatch.py" \
         || die "could not copy the watchdog to the worker"
-    peer_probe systemd-run --user --collect --unit dsv41-lil-memwatch1 -p RuntimeMaxSec="$DEADLINE_S" \
+    peer_probe systemd-run --user --collect --unit dsv41-lil-memwatch1 -p RuntimeMaxSec="$RANK_MAX_S" \
         -p StandardOutput=append:"$STATE/memwatch-1.log" -p StandardError=append:"$STATE/memwatch-1.log" \
         "${w1[@]}" || die "worker watchdog did not start"
-    systemd-run --user --collect --unit dsv41-lil-memwatch0 -p RuntimeMaxSec="$DEADLINE_S" \
+    systemd-run --user --collect --unit dsv41-lil-memwatch0 -p RuntimeMaxSec="$RANK_MAX_S" \
         -p StandardOutput=append:"$STATE/memwatch-0.log" -p StandardError=append:"$STATE/memwatch-0.log" \
         "${w0[@]}" || die "head watchdog did not start"
     ok=0
@@ -367,11 +372,11 @@ cmd_start() {
         sleep 1
     done
     [[ $ok == 1 ]] || die "memory watchdogs not healthy on both nodes"
-    bind=(-p RuntimeMaxSec="$DEADLINE_S" -p After=dsv41-lil-memwatch1.service -p BindsTo=dsv41-lil-memwatch1.service)
+    bind=(-p RuntimeMaxSec="$RANK_MAX_S" -p After=dsv41-lil-memwatch1.service -p BindsTo=dsv41-lil-memwatch1.service)
     peer_probe systemd-run --user --collect --unit dsv41-lil-r1 "${bind[@]}" \
         -p StandardOutput=append:"$STATE/rank-1.log" -p StandardError=append:"$STATE/rank-1.log" \
         "${argv1[@]}" || die "rank 1 did not start"
-    bind=(-p RuntimeMaxSec="$DEADLINE_S" -p After=dsv41-lil-memwatch0.service -p BindsTo=dsv41-lil-memwatch0.service)
+    bind=(-p RuntimeMaxSec="$RANK_MAX_S" -p After=dsv41-lil-memwatch0.service -p BindsTo=dsv41-lil-memwatch0.service)
     systemd-run --user --collect --unit dsv41-lil-r0 "${bind[@]}" \
         -p StandardOutput=append:"$STATE/rank-0.log" -p StandardError=append:"$STATE/rank-0.log" \
         "${argv0[@]}" || die "rank 0 did not start"
@@ -485,7 +490,7 @@ restore_locked() {  # REASON; the caller holds the lock and has bound the window
     local reason=$1 problems=() after
     log "restore ($reason)"
     touch "$STATE/aborting" 2>/dev/null || true
-    [[ -n ${DSV41_IN_WINDOW:-} ]] || systemctl --user stop dsv41-lil-window.service 2>/dev/null || true
+    [[ -n ${DSV41_IN_WINDOW:-} ]] || systemctl --user stop dsv41-lil-window.service dsv41-lil-serve.service 2>/dev/null || true
     systemctl --user stop dsv41-lil-dl0.service 2>/dev/null || true
     peer_probe systemctl --user stop dsv41-lil-dl1.service 2>/dev/null || true
     if ! stop_candidate; then
@@ -545,10 +550,61 @@ cmd_window() {  # the whole window; launched with systemd-run so a dropped ssh s
     cmd_restore window-complete "$LABEL"
 }
 
+keep_blocked() {  # prints why keeping is not safe now; prints nothing when it is
+    local u units
+    if [[ -e $STATE/aborting ]]; then echo "the window is aborting"; return; fi
+    for u in dsv41-lil-r0.service dsv41-lil-memwatch0.service; do
+        [[ $(unit_state here "$u") == active ]] || { echo "$u is not active"; return; }
+    done
+    for u in dsv41-lil-r1.service dsv41-lil-memwatch1.service; do
+        [[ $(unit_state peer_probe "$u") == active ]] || { echo "worker $u is not active"; return; }
+    done
+    stopped "$(unit_state here dsv41-lil-deadline.service)" || { echo "the dead-man restore is running"; return; }
+    units=$(systemctl --user list-units --plain --no-legend --state=active,activating 'dsv41-lil-abort-*') \
+        || { echo "cannot list abort units"; return; }
+    [[ -z $units ]] || { echo "an abort is queued"; return; }
+    curl -fsS -m 10 -o /dev/null "http://127.0.0.1:$API_PORT/v1/models" || echo "the API does not answer"
+}
+
+cmd_keep() {  # the candidate stays serving: disarm the dead-man timer; GLM stays stopped
+    local why
+    need_window
+    lock_wait 60 || die "another controller command holds the lock"
+    bind_window "$LABEL" || die "the window closed"
+    [[ -e $STATE/started ]] || die "candidate not started"
+    why=$(keep_blocked); [[ -z $why ]] || die "not keeping: $why"
+    systemctl --user stop dsv41-lil-deadline.timer || die "could not disarm the dead-man timer"
+    stopped "$(unit_state here dsv41-lil-deadline.timer)" || die "dead-man timer still active"
+    # Re-check: a breach or the deadline may have fired while the timer was being stopped.
+    why=$(keep_blocked)
+    [[ -z $why ]] || die "dead-man timer disarmed but not keeping: $why (serve aborts; run by hand: window.sh abort keep-failed)"
+    touch "$STATE/kept"
+    log "window $LABEL kept: candidate stays serving, GLM stays stopped, dead-man timer disarmed; 'window.sh restore' returns GLM"
+}
+
+cmd_serve() {  # the rest of a fenced, downloading window, ending in keep instead of restore
+    local step
+    export DSV41_IN_WINDOW=1
+    need_window
+    [[ -e $STATE/fenced ]] || die "not fenced"
+    for step in wait-download start wait-ready identity smoke keep; do
+        if ! /bin/bash "$SELF" "$step"; then
+            # A restore that already failed is not retried automatically (a person must look).
+            [[ -e $STATE/restore-incomplete ]] && { log "step $step failed after an incomplete restore; not retrying"; exit 1; }
+            /bin/bash "$SELF" abort "step-$step-failed" "$LABEL"
+            exit 1
+        fi
+    done
+    /bin/bash "$SELF" bench || { log "bench failed; candidate left serving (see the bench receipt)"; exit 1; }
+    log "serve complete: candidate serving, bench receipt written"
+}
+
 case "${1:-}" in
     install) cmd_install ;;
     preflight) cmd_preflight ;;
     window) cmd_window ;;
+    serve) cmd_serve ;;
+    keep) cmd_keep ;;
     fence) cmd_fence "${2:-}" ;;
     download) cmd_download ;;
     wait-download) cmd_wait_download ;;
@@ -561,5 +617,5 @@ case "${1:-}" in
     restore) cmd_restore manual ;;
     abort) log "ABORT: ${2:-unspecified}"; cmd_restore "abort-${2:-unspecified}" "${3:-}" ;;
     render) shift; render "$@" ;;
-    *) echo "usage: window.sh {install|preflight|window|fence [SECS]|download|wait-download|start|wait-ready|identity|smoke|bench|stop|restore|abort REASON [LABEL]|render RANK CORE}" >&2; exit 2 ;;
+    *) echo "usage: window.sh {install|preflight|window|serve|keep|fence [SECS]|download|wait-download|start|wait-ready|identity|smoke|bench|stop|restore|abort REASON [LABEL]|render RANK CORE}" >&2; exit 2 ;;
 esac

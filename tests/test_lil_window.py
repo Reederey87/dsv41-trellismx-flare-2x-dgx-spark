@@ -49,6 +49,8 @@ def test_conf_is_isolated_from_glm_and_user_config():
     assert "/v0.7.11/" in c["FLARE_URL"] and len(c["FLARE_TGZ_SHA256"]) == 64
     assert len(c["REVISION"]) == 40 and len(c["PUBLISHER_KEY_FPR"]) == 64
     assert "~" not in (WINDOW / "window.conf").read_text().replace("# ", "")
+    assert c["RANK_MAX_S"] == "infinity" and int(c["DEADLINE_S"]) > int(c["DOWNLOAD_TIMEOUT_S"])
+    assert len(c["FLARE_EXE_SHA256"]) == 64
 
 
 CORE0 = "/home/nvidia/dsv41-flare/cores/models/x/v/model.safetensors"

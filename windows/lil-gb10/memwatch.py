@@ -185,7 +185,7 @@ def main():
             kill_rank(args.rank_unit)
             print(f"memory watchdog breach: {reason}; killed {args.rank_unit}", flush=True)
             if head and not queue_abort(args.window, reason, args.label):
-                print("could not queue the abort; the dead-man timer remains", flush=True)
+                print("could not queue the abort; the dead-man timer remains unless the window was kept", flush=True)
             return 2
         seq += 1
         time.sleep(1)
