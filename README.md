@@ -106,8 +106,8 @@ lowest available memory in the startup log and under load before you rely on it.
 ### What the kit adds around the engine
 
 - A memory watchdog on each node that samples memory twice a second and stops the model when it
-  runs low or falls fast, to reduce the risk of a hard reset (running out of memory can hard-reset
-  a GB10).
+  runs low, to reduce the risk of a hard reset (running out of memory can hard-reset a GB10). A
+  fast-fall rule runs in shadow mode (it only logs) until a day of production logs is reviewed.
 - A recovery transaction around every experiment: a deadline that survives a reboot brings the
   known-good setup back, and a failed candidate brings it back at once.
 - A health supervisor that stops both halves cleanly when one of them fails.

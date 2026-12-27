@@ -75,8 +75,11 @@ class RateRule:
 
     def observe(self, t, avail, armed):
         """t in seconds (monotonic), avail in bytes -> True when the rule trips on this sample."""
+        if not armed:  # no baseline from before arming: the first armed sample only sets it
+            self.prev, self.hits = None, 0
+            return False
         prev, self.prev = self.prev, (t, avail)
-        if not armed or prev is None or t <= prev[0]:
+        if prev is None or t <= prev[0]:
             self.hits = 0
             return False
         slope = (avail - prev[1]) / (t - prev[0])  # bytes per second, negative when falling
