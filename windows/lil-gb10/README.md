@@ -39,7 +39,7 @@ to production closes window 2 with the new kit's `window.sh restore`.
 | Core | downloaded per rank with `flare download --rank N --tensor-parallel 2` at the pinned revision; each rank serves the cache entry its own download printed, with `--prestaged --tensor-parallel 2 --deployment gb10-tp2-cluster` (Flare's mode for independently acquired rank-local cores) |
 | Trust | publisher profile pinned by sha256; signing key pinned by fingerprint; private `trust.toml` and `config.toml` under the runtime tree (`~/.config/flare` is never read or written) |
 | Serving | rank 0 on the head, rank 1 on the worker, each given its own core path, loopback port 8002, rendezvous on the fabric at port 29810, `--memory-limit -10G` (window 2; the model card's `-12G` in window 1) `--kv-cache-limit memory --embedding-table-storage disk --embedding-table-cache-size 1GiB` (model card settings), plus `--max-concurrency 8` (this kit's tested value; the publisher's benchmark server had 16) |
-| Units | every candidate unit is transient (`dsv41-lil-*`); rank and watchdog units have lifetime cap `RANK_MAX_S` (now `infinity`, see serve), downloads `DOWNLOAD_TIMEOUT_S`; each rank is bound (`BindsTo=`) to its own node's memory watchdog. The only persistent units are the production watchdog timer and service on the head (`window.sh arm`); GLM's units are masked |
+| Units | every candidate unit is transient (`dsv41-lil-*`); rank and watchdog units have lifetime cap `RANK_MAX_S` (now `infinity`, see serve), downloads `DOWNLOAD_TIMEOUT_S`; each rank is bound (`BindsTo=`) to its own node's memory watchdog. The persistent units are the production watchdog timer and service on the head (`window.sh arm`) and, during an experiment, the recovery timer and service (`window.sh experiment begin`); GLM's units are masked |
 
 ## Procedure
 
@@ -156,11 +156,118 @@ first check at once.
 - **Stopping production on purpose:** `window.sh disarm`, then `window.sh restore`. Disarm waits for
   a running check, then takes the lock once. So an automatic start has either published its window
   (restore then stops it) or will refuse at its fence. `window.sh arm` turns production back on.
-- **Before any manual window** (a bench, a treatment): `window.sh disarm` first; after it,
-  `window.sh arm` from the kit that should serve.
+- **Before any experiment** (a bench, a treatment): use `window.sh experiment begin` (next section),
+  never a bare disarm. It keeps a way back to the known-good arm armed for the whole experiment.
 - **Upgrading the kit:** stage the new kit and run its `window.sh arm`. That re-pins the units and
   waits for a running check of the old kit. Then run `window.sh restore`; the watchdog starts the new
   kit at its next check, within about two minutes.
+
+- **Every start checks the node facts.** The fence of every start (`serve`, `window`, `fence`, and
+  `serve --auto`) runs the same both-node check as the watchdog, `vm.min_free_kbytes` included, and
+  refuses before it opens a window.
+
+## Experiments and recovery (TODO P0-1)
+
+`window.sh arm` first runs its own kit's install on both nodes, under the window lock. It then
+prepares the **known-good launch manifest**: the staged kit, and the sha256 of the rendered common
+argv, of the executable and of `config.toml` (equal on both nodes), plus the revision and
+deployment. It retires the previous record, enables the watchdog, and only then publishes the new
+record in `production/known-good`. A failed arm leaves either the old record (nothing changed yet)
+or none, so an experiment refuses to begin. Every experiment runs inside a recovery transaction that
+returns to that arm.
+
+Two locks. The production lock (`production/.lock`) serialises `experiment begin`, `experiment
+adopt`, `recover`, `arm` and `disarm`, and each one re-checks its state once it holds it. The window
+lock (`windows/.lock`) serialises every window change (fence, start, keep, restore). A production
+change takes the window lock only briefly and after its own, never the other way round. Every window
+records the kit that fenced it (`kit` in the window folder). Only that kit starts its ranks or
+continues it with `serve`, and nobody continues an automatic start by hand.
+
+- `window.sh experiment begin [DURATION]` (`90m`, `6h`; 10 minutes to 72 hours; default 6 h). It
+  needs the record, and production armed with the recorded kit, whose `window.conf` declares
+  `RECOVERY_FORMAT=1`. **First** it installs and enables two units pinned to the known-good kit, from
+  a clean unit state, so they survive a reboot:
+  - `dsv41-recovery.timer`: one calendar deadline and nothing else. `Persistent=true` makes a
+    deadline that passes while the host is off fire at boot. A monotonic trigger would fire at
+    enable: a startup delay already lies in the past mid-boot, and an inactivity delay counts from
+    the service's last run, even one from an earlier experiment.
+  - `dsv41-recovery.service`: runs that kit's `window.sh recover`. It is enabled for
+    `default.target`, so a reboot mid-experiment runs it at boot. It retries itself
+    (`Restart=on-failure`, every `RECOVER_RETRY_S`, no start limit).
+
+  **Then** it writes `production/experiment`, disarms production and stops serving (the safe
+  restore), and checks that no flare process is left on either node. Start the candidate with its
+  own staged kit's `serve`. `keep`, bench and soak do not touch the recovery.
+- **A failed candidate recovers at once.** During an experiment, every failure-driven close starts
+  the recovery: a failed fence or step, a memory breach, the supervisor, the dead-man deadline, or a
+  watchdog close. A refused start does not: an open window, a busy lock, or a recovery in progress.
+  Neither does a manual `window.sh restore`, so the candidate can be tried again.
+- **While a recovery runs**, manual fences refuse (exit 3). An automatic start (`serve --auto`)
+  always needs production armed (enabled and running) with its own kit, checked under the window
+  lock before it creates anything. While an experiment is open it also needs its kit to be the
+  known-good one (the watchdog checks this before it spends a start), so a candidate armed by an
+  adoption that died before its commit cannot start itself.
+- `window.sh experiment end` runs the recovery now. `window.sh experiment status` shows the
+  marker, the units, the armed kit and the last recovery lines.
+- `window.sh experiment adopt` (owner go only) must run from the kit that started the kept window,
+  with no recovery running and every keep check passing. It records the adoption with a fresh token
+  first. It then verifies the candidate's install on both nodes (no reinstall while it serves) and
+  writes the candidate's watchdog units, keeping the old record. The record accepts only the
+  `config.toml` the install writes, so a later recovery can reproduce it. The commit runs under the
+  window lock: it re-checks the window, enables the candidate's watchdog, re-checks the window once
+  more and publishes the new record, which carries the token. If any of that fails, it disarms the
+  candidate's watchdog again, and if even that fails it starts the recovery at once. Only after the
+  commit does it disable the recovery. A second `adopt` after a committed one refuses, and
+  `experiment end` finishes it. A recovery run after a crash finishes an adoption whose token is in the record (re-enabling
+  its watchdog if needed), and rolls back any other one, same kit included, to the old record.
+- `window.sh arm` refuses while an experiment is open; use `experiment end` or `experiment adopt`.
+
+`window.sh recover` runs only from the known-good kit and only while an experiment is open. It exits
+0 when it is done, or when a person must look. A non-zero exit makes systemd run it again after
+`RECOVER_RETRY_S`. It logs to `windows/recovery.log` and the journal. Each run is idempotent:
+
+1. A production watchdog of another kit (an adoption that did not commit) is disarmed first, and a
+   running check is waited for. While the worker does not answer, it logs ATTENTION and retries. Recovery time counts from when
+   both hosts answer.
+2. It marks the recovery (`production/recovering`), then takes the window lock once, so a fence
+   that started before the marker has published its window. Any open window that is not an
+   automatic start of the known-good kit in this boot is stopped through the safe restore, with
+   bounded retries of an incomplete one; once those are spent it stops for a person. A known-good
+   start that the watchdog launched in this boot is left alone.
+3. When no window is open (and no serve unit is still running, else it retries), it re-runs the known-good kit's install on both nodes, in a fresh bash, so
+   `set -e` holds. That restores the config, executable and publisher profile. It then checks
+   `config.toml` and the rendered argv against the record.
+4. If production is not armed (enabled and running) with the known-good kit, it re-arms it. That
+   only rewrites and enables the watchdog units: no install, the record unchanged, what serves untouched.
+   When nothing serves, it runs one watchdog check, which starts `serve --auto` within the watchdog's
+   budget. If that budget is spent, recovery checks the node facts and launches `serve --auto`
+   itself, at most `RECOVER_ATTEMPTS` (3) times per experiment. A failed node check costs no
+   attempt, and an unreadable start record stops it for a person.
+5. It waits up to `RECOVER_SERVE_S` for the start to reach `keep`, and retries at once if a window
+   that is not a known-good start appears meanwhile. It then requires an automatic
+   start of the known-good kit that is kept and not closing, a smoke that passed for that start,
+   `/health` ok, the recorded executable on both ranks, and production armed with that kit. Only then
+   does it close the experiment and disable the recovery units. A cleanup that fails is retried, and
+   the next run, finding no experiment, finishes it.
+
+## Memory watchdog (TODO P1-13)
+
+Each node's watchdog samples every 0.5 s and writes one line per second, plus every line that
+trips or warns. It reads MemAvailable, less any driver memory booked as reclaimable kernel memory
+(KReclaimable above SReclaimable; equal on our nodes, so in practice MemAvailable). The earlier
+trips are unchanged: one sample under 5 GiB, two in a row under 7 GiB, swap growth over 4 GiB, and
+lost worker telemetry.
+
+- **Fall rate.** It trips when memory is projected to cross `RATE_FLOOR_GIB` (5) within
+  `RATE_HORIZON_S` (2 s) on two consecutive samples, both taken after arming (the first armed sample is only the baseline). It counts only after `wait-ready` has seen the
+  API and `/health` and created `rate-armed` on both nodes, so the startup ramp (about 100 GiB in
+  two minutes) cannot trip it. `RATE_MODE=shadow` only logs `would_fire`; switch it to `enforce`
+  after 24 h of production with the would-have-fired lines reviewed. In the recorded traces, memory
+  never falls faster than 0.19 GiB/s after ready. At 8.5 GiB the rule needs about 1.75 GiB/s.
+- **Pressure.** PSI `memory full avg10` is logged with every line, and from 10% the line carries
+  `warn`. It never kills.
+- A process blocked in a GB10 device allocation may not die even on SIGKILL, so the watchdog is a
+  backstop. The real guard is admission: never start a load that does not fit.
 
 ## Pre-registered gate (written before the first window)
 
@@ -252,8 +359,9 @@ publisher's), this recipe comes within 3% of the card's code, eight-request and 
   plus the 191 GiB assembled core) is a separate step that needs
   the owner's go.
 - **Head reboot during a window:** with `GLM_RETURN=0` and production armed, the watchdog closes the
-  stale window and starts the recipe again (next section). Without production armed, nothing starts
-  at boot; run `window.sh restore` to stop the worker's surviving rank, then start a new window. With
+  stale window and starts the recipe again (next section). During an experiment, the boot-time
+  recovery brings the known-good arm back. Without production armed and outside an experiment,
+  nothing starts at boot; run `window.sh restore` to stop the worker's surviving rank, then start a new window. With
   `GLM_RETURN=1`: GLM's owner starts at boot. The supervisor and the head's rank are gone. The worker's
   candidate rank ends only if it exits on losing rank 0 (it has no lifetime cap,
   `RANK_MAX_S=infinity`). Until then GLM's own start can fail its memory gate and use up its restart budget,
