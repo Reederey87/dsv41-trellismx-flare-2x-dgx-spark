@@ -168,16 +168,20 @@ first check at once.
 
 ## Experiments and recovery (TODO P0-1)
 
-`window.sh arm` first runs its own kit's install on both nodes. It then prepares the **known-good
-launch manifest**: the staged kit, and the sha256 of the rendered common argv, of the executable and
-of `config.toml` (equal on both nodes), plus the revision and deployment. It retires the previous
-record, enables the watchdog, and only then publishes the new record in `production/known-good`. A
-failed arm leaves either the old record (nothing changed yet) or none, so an experiment refuses to
-begin. Every experiment runs inside a recovery transaction that returns to that arm.
+`window.sh arm` first runs its own kit's install on both nodes, under the window lock. It then
+prepares the **known-good launch manifest**: the staged kit, and the sha256 of the rendered common
+argv, of the executable and of `config.toml` (equal on both nodes), plus the revision and
+deployment. It retires the previous record, enables the watchdog, and only then publishes the new
+record in `production/known-good`. A failed arm leaves either the old record (nothing changed yet)
+or none, so an experiment refuses to begin. Every experiment runs inside a recovery transaction that
+returns to that arm.
 
-One production lock (`production/.lock`) serialises `experiment begin`, `experiment adopt`,
-`recover`, `arm` and `disarm`. Each one re-checks its state once it holds the lock. Every window
-records the kit that fenced it (`kit` in the window folder).
+Two locks. The production lock (`production/.lock`) serialises `experiment begin`, `experiment
+adopt`, `recover`, `arm` and `disarm`, and each one re-checks its state once it holds it. The window
+lock (`windows/.lock`) serialises every window change (fence, start, keep, restore). A production
+change takes the window lock only briefly and after its own, never the other way round. Every window
+records the kit that fenced it (`kit` in the window folder). Only that kit starts its ranks or
+continues it with `serve`, and nobody continues an automatic start by hand.
 
 - `window.sh experiment begin [DURATION]` (`90m`, `6h`; 10 minutes to 72 hours; default 6 h). It
   needs the record, and production armed with the recorded kit, whose `window.conf` declares
@@ -198,14 +202,19 @@ records the kit that fenced it (`kit` in the window folder).
   the recovery: a failed fence or step, a memory breach, the supervisor, the dead-man deadline, or a
   watchdog close. A refused start does not: an open window, a busy lock, or a recovery in progress.
   Neither does a manual `window.sh restore`, so the candidate can be tried again.
-- **While a recovery runs**, manual fences refuse (exit 3), and only the known-good kit's
-  `serve --auto` can start.
+- **While a recovery runs**, manual fences refuse (exit 3). An automatic start (`serve --auto`)
+  always needs production armed (enabled and running) with its own kit, checked under the window
+  lock before it creates anything; during an experiment only recovery arms, and only the known-good
+  kit.
 - `window.sh experiment end` runs the recovery now. `window.sh experiment status` shows the
   marker, the units, the armed kit and the last recovery lines.
 - `window.sh experiment adopt` (owner go only) must run from the kit that started the kept window,
-  with no recovery running and every keep check passing. It records the adoption first, then arms
-  the candidate kit, which becomes the known-good arm, and disables the recovery. If it stops after
-  arming, the next recovery run finishes the adoption instead of undoing it.
+  with no recovery running and every keep check passing. It records the adoption with a fresh token
+  first. It then verifies the candidate's install on both nodes (no reinstall while it serves) and
+  arms the candidate kit, keeping the old record. At the commit it re-checks the window under the
+  window lock and publishes the new record, which carries the token. Only then does it disable the
+  recovery. A recovery run after a crash finishes an adoption whose token is in the record (re-enabling
+  its watchdog if needed), and rolls back any other one, same kit included, to the old record.
 - `window.sh arm` refuses while an experiment is open; use `experiment end` or `experiment adopt`.
 
 `window.sh recover` runs only from the known-good kit and only while an experiment is open. It exits
@@ -214,18 +223,22 @@ records the kit that fenced it (`kit` in the window folder).
 
 1. While the worker does not answer, it logs ATTENTION and retries. Recovery time counts from when
    both hosts answer.
-2. Any open window that is not an automatic start of the known-good kit is stopped through the safe
-   restore, with bounded retries of an incomplete one. A known-good start that the watchdog launched,
-   for example after a reboot, is left alone.
+2. It marks the recovery (`production/recovering`), then takes the window lock once, so a fence
+   that started before the marker has published its window. Any open window that is not an
+   automatic start of the known-good kit in this boot is stopped through the safe restore, with
+   bounded retries of an incomplete one; once those are spent it stops for a person. A known-good
+   start that the watchdog launched in this boot is left alone.
 3. When nothing serves, it re-runs the known-good kit's install on both nodes, in a fresh bash, so
    `set -e` holds. That restores the config, executable and publisher profile. It then checks
    `config.toml` and the rendered argv against the record.
-4. If production is not armed with the known-good kit, it re-arms it, without touching what serves.
+4. If production is not armed (enabled and running) with the known-good kit, it re-arms it. That
+   only rewrites and enables the watchdog units: no install, the record unchanged, what serves untouched.
    When nothing serves, it runs one watchdog check, which starts `serve --auto` within the watchdog's
    budget. If that budget is spent, recovery checks the node facts and launches `serve --auto`
    itself, at most `RECOVER_ATTEMPTS` (3) times per experiment. A failed node check costs no
    attempt, and an unreadable start record stops it for a person.
-5. It waits up to `RECOVER_SERVE_S` for the start to reach `keep`. It then requires an automatic
+5. It waits up to `RECOVER_SERVE_S` for the start to reach `keep`, and retries at once if a window
+   that is not a known-good start appears meanwhile. It then requires an automatic
    start of the known-good kit that is kept and not closing, a smoke that passed for that start,
    `/health` ok, the recorded executable on both ranks, and production armed with that kit. Only then
    does it close the experiment and disable the recovery units. A cleanup that fails is retried, and

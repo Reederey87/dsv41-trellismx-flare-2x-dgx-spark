@@ -30,7 +30,14 @@ sleep() { :; }
 pgrep() { return 1; }
 loginctl() { echo yes; }
 systemd-run() { call systemd-run "$@"; }
-peer() { call peer "$@"; [[ $1 != sha256sum ]] || echo "$CFG  $2"; return "${PEER_RC:-0}"; }
+peer() {
+    call peer "$@"
+    case $1 in
+        sha256sum) if [[ $2 == "$BIN" ]]; then echo "$FLARE_EXE_SHA256  $2"; else echo "$CFG  $2"; fi ;;
+        loginctl) echo yes ;;
+    esac
+    return "${PEER_RC:-0}"
+}
 peer_probe() { call peer_probe "$@"; [[ $1 != pgrep ]] || return 1; }
 date() { if [[ $* == *-d* ]]; then echo "2026-12-27 10:00:00 UTC"; else command date "$@"; fi; }
 CFG=cfghash
@@ -63,6 +70,7 @@ peer_fn() { node_facts; }
 cp() { if [[ $1 == /proc/* ]]; then echo boot-1 > "$2"; else command cp "$@"; fi; }
 systemctl() { call systemctl "$@"; }
 fence_glm() { call fence_glm; }
+armed_kit() { cat "$R/state/armed" 2>/dev/null; }
 """
 
 
@@ -83,22 +91,38 @@ def test_fence_opens_a_window_that_records_its_kit_when_both_nodes_agree(tmp_pat
     assert "fence_glm" in calls(tmp_path)
 
 
-@pytest.mark.parametrize(("setup", "auto", "message"), [
-    ("echo lil-x > \"$LABEL_FILE\"; ", "", "is still open"),
-    ("touch \"$R/production/recovering\"; ", "", "recovery of the known-good arm is in progress"),
-    ("", "", "another controller command holds the lock"),
+@pytest.mark.parametrize(("setup", "message"), [
+    ("echo lil-x > \"$LABEL_FILE\"; ", "is still open"),
+    ("touch \"$R/production/recovering\"; ", "recovery of the known-good arm is in progress"),
+    ("", "another controller command holds the lock"),
+    ("DSV41_AUTO=1; ", "not armed with this kit"),  # disarmed
+    ("DSV41_AUTO=1; echo \"$R/kit/other\" > \"$R/state/armed\"; ", "not armed with this kit"),
 ])
-def test_fence_refusals_exit_3_and_touch_nothing(tmp_path, setup, auto, message):
+def test_fence_refusals_exit_3_and_touch_nothing(tmp_path, setup, message):
     env = {"FLOCK_RC": "1"} if "lock" in message else {}
     r = bash(tmp_path, FACTS + setup + "cmd_fence", **env)
     assert r.returncode == 3 and message in r.stderr
-    assert not any(c.startswith(("systemd-run", "fence_glm")) for c in calls(tmp_path))
+    assert not any(c.startswith(("systemd-run", "fence_glm", "peer")) for c in calls(tmp_path))
+    assert not [p for p in (tmp_path / "windows").iterdir() if p.name.startswith("lil-")]
 
 
-def test_an_automatic_start_is_not_refused_by_a_recovery_in_progress(tmp_path):
-    r = bash(tmp_path, FACTS + 'touch "$R/production/recovering"; DSV41_AUTO=1; '
-                                'systemctl() { call systemctl "$@"; }; cmd_fence')
+def test_an_automatic_start_of_the_armed_kit_is_not_refused_by_a_recovery_in_progress(tmp_path):
+    r = bash(tmp_path, FACTS + 'touch "$R/production/recovering"; echo "$KIT" > "$R/state/armed"; DSV41_AUTO=1; cmd_fence')
     assert r.returncode == 0, r.stderr
+    label = (tmp_path / "windows" / "current").read_text().strip()
+    assert (tmp_path / "windows" / label / "auto").exists()
+
+
+@pytest.mark.parametrize(("kit", "auto", "message"), [
+    ("$R/kit/other", "", "opened by another kit"),
+    ("$KIT", "1", "is an automatic start"),
+])
+def test_serve_continues_only_a_manual_window_of_its_own_kit(tmp_path, kit, auto, message):
+    s = "$R/windows/lil-20261227T100000Z"
+    setup = (f'mkdir -p "{s}"; echo lil-20261227T100000Z > "$LABEL_FILE"; echo "{kit}" > "{s}/kit"; '
+             f'touch "{s}/fenced"; [[ -z "{auto}" ]] || touch "{s}/auto"; ')
+    r = bash(tmp_path, setup + "cmd_serve")
+    assert r.returncode == 1 and message in r.stderr
 
 
 @pytest.mark.parametrize(("fence_rc", "recovers"), [(1, True), (3, False)])
@@ -124,12 +148,13 @@ def test_recovery_units_fire_only_at_the_deadline_or_boot_and_retry_themselves(t
     assert "StartLimitIntervalSec=0" in service and "WantedBy=default.target" in service
 
 
-def test_armed_kit_reads_the_enabled_watchdog_unit(tmp_path):
+def test_armed_kit_needs_the_watchdog_timer_enabled_and_running(tmp_path):
     body = ('mkdir -p "$HOME/.config/systemd/user"; '
             'echo "ExecStart=/bin/bash $R/kit/k1/window.sh watchdog" > "$HOME/.config/systemd/user/dsv41-watchdog.service"; '
-            'systemctl() { return "${ENABLED_RC:-0}"; }; armed_kit')
+            'systemctl() { [[ $* != *is-enabled* ]] || return "${ENABLED_RC:-0}"; echo "${TIMER:-active}"; }; armed_kit')
     assert bash(tmp_path, body).stdout.strip() == f"{tmp_path}/kit/k1"
     assert bash(tmp_path, body, ENABLED_RC="1").returncode != 0
+    assert bash(tmp_path, body, TIMER="inactive").returncode != 0  # enabled but stopped is not armed
 
 
 # --- P0-1: experiment begin -----------------------------------------------------------------------
@@ -242,7 +267,16 @@ def test_a_failed_arm_leaves_no_stale_known_good_record(tmp_path, env):
 
 RECOVER = SYSTEMCTL + known_good() + ARMED + r"""
 touch "$EXP"
-sha256sum() { if [[ ${1:-} == "$R/config.toml" ]]; then echo "${HEAD_CFG:-$CFG}  $1"; else command sha256sum "$@"; fi; }
+sha256sum() {
+    case ${1:-} in
+        "$R/config.toml") echo "${HEAD_CFG:-$CFG}  $1" ;;
+        "$BIN") echo "$FLARE_EXE_SHA256  $1" ;;
+        *) command sha256sum "$@" ;;
+    esac
+}
+wait_check_done() { :; }
+window_boot() { cat "$STATE/boot" 2>/dev/null || echo this; }
+closing() { return 1; }
 local_fn() { call local_fn "$@"; return "${INSTALL_RC:-0}"; }
 peer_fn() { call peer_fn "$@"; }
 start_facts() { echo "${FACTS_WHY:-}"; }
@@ -257,18 +291,26 @@ present() {
 }
 make_window() {  # KIT AUTO: what a start of that kit leaves behind once kept
     local s="$R/windows/lil-20261227T100000Z"
-    mkdir -p "$s"; echo lil-20261227T100000Z > "$LABEL_FILE"; echo "$1" > "$s/kit"
+    rm -rf "$s"; mkdir -p "$s"; echo lil-20261227T100000Z > "$LABEL_FILE"; echo "$1" > "$s/kit"
     if [[ -n $2 ]]; then touch "$s/auto"; fi
     touch "$s/started"; touch -t 203001010000 "$s/smoke-ok"; touch "$s/kept"
     printf 'rank0_exe_sha256=%s\nrank1_exe_sha256=%s\n' "$FLARE_EXE_SHA256" "$FLARE_EXE_SHA256" > "$s/identity.txt"
 }
-serve_starts() { if [[ -n ${SERVE_OK:-} ]]; then make_window "$KIT" auto; touch "$R/state/serve"; fi; }
+serve_starts() { if [[ -n ${SERVE_OK:-} ]]; then make_window "${SERVE_KIT:-$KIT}" auto; touch "$R/state/serve"; fi; }
 cmd_restore() { call restore "$@"; [[ ${RESTORE_RC:-0} == 0 ]] || return 1; rm -f "$LABEL_FILE"; }
-cmd_arm() { call arm "${DSV41_RECOVERING:-}${DSV41_ADOPT:-}"; echo "$KIT" > "$R/state/armed"; }
-systemctl() {
+if [[ -z ${REAL_ARM:-} ]]; then cmd_arm() { call arm "${DSV41_RECOVERING:-}${DSV41_ADOPT:-}"; echo "$KIT" > "$R/state/armed"; }; fi
+systemctl() {  # the production timer is armed while state/armed exists
     call systemctl "$@"
+    local u="$HOME/.config/systemd/user/dsv41-watchdog.service"
     case "$*" in
         *start\ dsv41-watchdog.service*) [[ -z ${WATCHDOG_SERVES:-} ]] || serve_starts ;;
+        *stop\ dsv41-watchdog.timer*|*disable\ --now\ dsv41-watchdog.timer*) rm -f "$R/state/armed" ;;
+        *enable\ --now\ dsv41-watchdog.timer*)
+            [[ ${ENABLE_RC:-0} == 0 ]] || return 1
+            sed -n 's|^ExecStart=/bin/bash \(.*\)/window\.sh watchdog$|\1|p' "$u" 2>/dev/null > "$R/state/armed"
+            [[ -s $R/state/armed ]] || rm -f "$R/state/armed" ;;
+        *is-enabled\ --quiet\ dsv41-watchdog.timer*) [[ -e $R/state/armed ]] ;;
+        *show\ dsv41-watchdog.timer*) if [[ -e $R/state/armed ]]; then echo active; else echo inactive; fi ;;
         *show\ dsv41-recovery.timer*) echo active ;;
         *show*) echo inactive ;;
     esac
@@ -295,7 +337,8 @@ CANDIDATE = 'make_window "$R/kit/candidate" ""\n'
 def test_recover_stops_the_candidate_installs_and_the_armed_watchdog_serves(tmp_path):
     recover(tmp_path, CANDIDATE + 'rm "$R/state/armed"\n', expect=0, SERVE_OK="1", WATCHDOG_SERVES="1")
     log = calls(tmp_path)
-    assert log.index("restore watchdog-recovery") < log.index("local_fn install_node") < log.index("arm 1")
+    restore = log.index("restore watchdog-recovery lil-20261227T100000Z")
+    assert restore < log.index("local_fn install_node") < log.index("arm 1")
     assert log.index("arm 1") < log.index("systemctl --user start dsv41-watchdog.service")
     assert not any("serve --auto" in c for c in log)  # the watchdog's own start served
     assert "recovery_disable" in log and not exists(tmp_path, "state/disabled-before-close")
@@ -364,14 +407,53 @@ def test_recover_accepts_a_known_good_start_after_a_reboot_without_tearing_it_do
 
 
 def test_recover_repairs_a_lost_arm_without_touching_what_serves(tmp_path):
-    recover(tmp_path, 'make_window "$KIT" auto; rm "$R/state/armed"\n', expect=0)
+    before = 'make_window "$KIT" auto; rm "$R/state/armed"; cp "$KG" "$R/state/kg-before"\n'
+    recover(tmp_path, before, expect=0, REAL_ARM="1")  # the real arm: units only, no install, record kept
     log = calls(tmp_path)
-    assert "arm 1" in log and not any(c.startswith(("restore", "local_fn")) for c in log)
+    assert "systemctl --user enable --now dsv41-watchdog.timer" in log
+    assert not any(c.startswith(("restore", "local_fn", "peer_fn")) for c in log)
+    assert (tmp_path / "state" / "armed").read_text().strip() == f"{tmp_path}/kit/known"
+    assert (tmp_path / "production" / "known-good").read_text() == (tmp_path / "state" / "kg-before").read_text()
+
+
+def test_recover_installs_once_when_nothing_serves_then_arms_with_units_only(tmp_path):
+    recover(tmp_path, 'rm "$R/state/armed"\n', expect=0, REAL_ARM="1", SERVE_OK="1", WATCHDOG_SERVES="1")
+    assert calls(tmp_path).count("local_fn install_node") == 1
+
+
+def test_recover_takes_the_window_lock_after_marking_recovery(tmp_path):
+    recover(tmp_path, 'lock_wait() { [[ -e $R/production/recovering ]] && call barrier-after-marker; }\n'
+                      'make_window "$KIT" auto\n', expect=0)
+    assert "barrier-after-marker" in calls(tmp_path)
+
+
+def test_recover_restores_a_known_good_start_left_from_an_earlier_boot(tmp_path):
+    recover(tmp_path, 'make_window "$KIT" auto; echo earlier > "$R/windows/lil-20261227T100000Z/boot"\n',
+            expect=0, SERVE_OK="1", WATCHDOG_SERVES="1")
+    assert "restore watchdog-recovery lil-20261227T100000Z" in calls(tmp_path)
+
+
+def test_recover_stops_retrying_a_window_whose_close_retries_are_spent(tmp_path):
+    s = "$R/windows/lil-20261227T100000Z"
+    recover(tmp_path, f'{CANDIDATE}touch "{s}/restore-incomplete"; printf "1\\n2\\n3\\n" > "{s}/close-retries"\n',
+            expect=0)
+    assert "a person must look" in log_text(tmp_path) and not any(c.startswith("restore") for c in calls(tmp_path))
+    assert exists(tmp_path, "production/experiment")
+
+
+def test_recover_retries_when_a_foreign_window_appears_while_it_waits(tmp_path):
+    recover(tmp_path, expect=1, SERVE_OK="1", SERVE_KIT=f"{tmp_path}/kit/candidate")
+    assert "is not a known-good start" in log_text(tmp_path) and exists(tmp_path, "production/experiment")
+
+
+def test_recover_without_an_experiment_clears_a_stale_recovering_marker(tmp_path):
+    recover(tmp_path, 'rm -f "$EXP"; touch "$R/production/recovering"\n', expect=0)
+    assert not exists(tmp_path, "production/recovering") and "recovery_disable" in calls(tmp_path)
 
 
 def test_recover_never_certifies_a_manual_start_even_of_the_same_kit(tmp_path):
     recover(tmp_path, 'make_window "$KIT" ""\n', expect=0, SERVE_OK="1", WATCHDOG_SERVES="1")
-    assert "restore watchdog-recovery" in calls(tmp_path)
+    assert "restore watchdog-recovery lil-20261227T100000Z" in calls(tmp_path)
 
 
 def test_recover_cleanup_closes_the_experiment_before_disabling_its_units(tmp_path):
@@ -387,15 +469,37 @@ def test_recover_only_from_the_known_good_kit(tmp_path):
     assert not any(c.startswith("restore") for c in calls(tmp_path))
 
 
-def test_recover_finishes_an_adoption_that_stopped_after_arming(tmp_path):
-    recover(tmp_path, f'{known_good("$R/kit/candidate")}echo "adopting=$R/kit/candidate" >> "$EXP"\n', expect=0)
+ADOPTING = 'printf "adopting=%s\\nadopt_token=t1\\n" "{kit}" >> "$EXP"\n'
+
+
+def test_recover_finishes_a_committed_adoption(tmp_path):
+    setup = (known_good("$R/kit/candidate") + 'echo adopt=t1 >> "$KG"; echo "$R/kit/candidate" > "$R/state/armed"\n'
+             + ADOPTING.format(kit="$R/kit/candidate"))
+    recover(tmp_path, setup, expect=0)
     assert "finished the adoption" in log_text(tmp_path) and not exists(tmp_path, "production/experiment")
     assert not any(c.startswith(("restore", "arm")) for c in calls(tmp_path))
 
 
+def test_recover_retries_a_committed_adoption_whose_watchdog_is_not_running(tmp_path):
+    setup = (known_good("$R/kit/candidate") + 'echo adopt=t1 >> "$KG"; rm "$R/state/armed"\n'
+             + ADOPTING.format(kit="$R/kit/candidate"))
+    recover(tmp_path, setup, expect=1)
+    assert "watchdog is not running" in log_text(tmp_path) and exists(tmp_path, "production/experiment")
+
+
+@pytest.mark.parametrize("kit", ["$KIT", "$R/kit/candidate"])
+def test_recover_rolls_back_an_adoption_that_did_not_commit(tmp_path, kit):
+    # Same kit: the old record already names it, but carries no token. Two kits: the record is still the old one.
+    setup = CANDIDATE.replace("$R/kit/candidate", kit) + 'rm "$R/state/armed"\n' + ADOPTING.format(kit=kit)
+    recover(tmp_path, setup, expect=0, SERVE_OK="1", WATCHDOG_SERVES="1")
+    assert "was not committed" in log_text(tmp_path) and "recovered: known-good" in log_text(tmp_path)
+    assert "restore watchdog-recovery lil-20261227T100000Z" in calls(tmp_path)
+    assert not exists(tmp_path, "production/experiment")
+
+
 # --- P0-1: adopt ----------------------------------------------------------------------------------
 
-ADOPT = RECOVER + 'KIT=$R/kit/candidate; keep_blocked() { echo "${BLOCKED:-}"; }\n'
+ADOPT = RECOVER + 'KIT=$R/kit/candidate; SELF=$KIT/window.sh; mkdir -p "$KIT"; keep_blocked() { echo "${BLOCKED:-}"; }\n'
 
 
 @pytest.mark.parametrize(("setup", "env", "message"), [
@@ -418,6 +522,41 @@ def test_adopt_records_itself_then_arms_the_candidate_and_closes(tmp_path):
     assert r.returncode == 0, r.stderr
     assert "arm 1" in calls(tmp_path)  # the adoption was on record when the arm changed
     assert "recovery_disable" in calls(tmp_path) and not exists(tmp_path, "production/experiment")
+
+
+def test_adopt_with_the_real_arm_publishes_the_candidate_record_with_its_token(tmp_path):
+    r = bash(tmp_path, ADOPT + 'make_window "$KIT" ""; cmd_experiment_adopt', REAL_ARM="1")
+    assert r.returncode == 0, r.stderr
+    record = (tmp_path / "production" / "known-good").read_text()
+    assert f"kit={tmp_path}/kit/candidate" in record and "adopt=" in record and "adopt=\n" not in record
+    assert (tmp_path / "state" / "armed").read_text().strip() == f"{tmp_path}/kit/candidate"
+    assert not any(c.startswith(("local_fn", "peer_fn")) for c in calls(tmp_path))  # verified, not reinstalled
+
+
+@pytest.mark.parametrize(("env", "message"), [
+    ({"ENABLE_RC": "1"}, "could not enable the watchdog timer"),
+    ({"BLOCK_SECOND": "1"}, "adoption not committed"),  # the candidate failed while the arm ran
+])
+def test_an_interrupted_adoption_keeps_the_old_record_and_recovery_rolls_it_back(tmp_path, env, message):
+    blocked = ('keep_blocked() { if [[ -n ${BLOCK_SECOND:-} && -e $R/state/checked ]]; then echo "the window is aborting"; '
+               'else touch "$R/state/checked"; fi; }; ')
+    r = bash(tmp_path, ADOPT + blocked + 'make_window "$KIT" ""; cmd_experiment_adopt', REAL_ARM="1", **env)
+    assert r.returncode == 1 and message in r.stderr
+    assert (tmp_path / "production" / "known-good").read_text().startswith(f"kit={tmp_path}/kit/known\n")
+    marker = (tmp_path / "production" / "experiment").read_text()
+    assert f"adopting={tmp_path}/kit/candidate" in marker
+    # The recovery deadline then runs from the known-good kit and rolls the adoption back.
+    recover(tmp_path, 'rm -f "$R/calls"\n', expect=0, REAL_ARM="1", SERVE_OK="1", WATCHDOG_SERVES="1")
+    assert "was not committed" in log_text(tmp_path) and "recovered: known-good" in log_text(tmp_path)
+    assert (tmp_path / "state" / "armed").read_text().strip() == f"{tmp_path}/kit/known"
+
+
+def test_a_retried_adoption_keeps_one_adoption_record(tmp_path):
+    body = ADOPT + 'make_window "$KIT" ""; cmd_arm() { return 1; }; '
+    bash(tmp_path, body + "cmd_experiment_adopt")
+    bash(tmp_path, body.replace('make_window "$KIT" ""; ', "") + "cmd_experiment_adopt")
+    marker = (tmp_path / "production" / "experiment").read_text()
+    assert marker.count("adopting=") == 1 and marker.count("adopt_token=") == 1
 
 
 # --- P1-13: memory watchdog rules -----------------------------------------------------------------

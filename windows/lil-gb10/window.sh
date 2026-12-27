@@ -36,8 +36,10 @@
 #   abort REASON [LABEL]  record REASON, then restore; LABEL binds the abort to one window
 #   render RANK CORE      print the serving argv for a rank (used by start, identity and tests)
 #
-# Safety model: one flock serialises every state change and is held through the whole fence and
-# restore. Restore never starts GLM until the candidate is confirmed gone on both nodes. Each
+# Safety model: two locks. The window lock (windows/.lock) serialises every window change and is held
+# through the whole fence and restore. The production lock (production/.lock) serialises begin, adopt,
+# recover, arm and disarm; a holder takes the window lock only briefly, after it (never the reverse).
+# Restore never starts GLM until the candidate is confirmed gone on both nodes. Each
 # rank is bound (BindsTo) to its own node's memory watchdog and capped at RANK_MAX_S, so it
 # cannot outlive the watchdog. With production armed, the dsv41-watchdog timer runs after a reboot:
 # it waits for the worker, closes the window the reboot left behind, and starts the recipe again.
@@ -252,10 +254,12 @@ fence_glm() {  # returns non-zero on any failure; the caller restores
 cmd_fence() {
     local secs=${1:-$DEADLINE_S} label why
     [[ $secs =~ ^[0-9]+$ ]] || die "fence takes a whole number of seconds"
-    mkdir -p "$R/windows"
+    mkdir -p "$R/windows" || die "cannot create $R/windows"
     lock_wait 60 || refuse "another controller command holds the lock"
     [[ ! -s $LABEL_FILE ]] || refuse "window $(cat "$LABEL_FILE") is still open; restore it first"
-    if [[ -z ${DSV41_AUTO:-} && -e $R/production/recovering ]]; then
+    if [[ -n ${DSV41_AUTO:-} ]]; then  # an automatic start: production armed with this kit, checked under the lock
+        [[ $(armed_kit) == "$KIT" ]] || refuse "production is not armed with this kit; automatic start cancelled"
+    elif [[ -e $R/production/recovering ]]; then
         refuse "a recovery of the known-good arm is in progress (window.sh experiment status)"
     fi
     # Node facts (kernel reserve, digests, disk, strays) on every start, manual serve included (TODO P1-9b).
@@ -266,10 +270,7 @@ cmd_fence() {
     STATE="$R/windows/$label"; LABEL=$label
     cp /proc/sys/kernel/random/boot_id "$STATE/boot-id" || die "cannot record the boot id"
     printf '%s\n' "$KIT" > "$STATE/kit" || die "cannot record the kit"
-    if [[ -n ${DSV41_AUTO:-} ]]; then  # an automatic start: production must still be armed, checked under the lock
-        systemctl --user is-enabled --quiet dsv41-watchdog.timer || refuse "production is disarmed; automatic start cancelled"
-        touch "$STATE/auto" || die "cannot mark the window automatic"
-    fi
+    if [[ -n ${DSV41_AUTO:-} ]]; then touch "$STATE/auto" || die "cannot mark the window automatic"; fi
     if [[ $GLM_RETURN == 1 ]]; then  # only a GLM return compares invocations
         systemctl --user show b12x-flare-production.service -p InvocationID --value > "$STATE/glm-invocation-before"
         [[ -n $(tr -d '[:space:]' < "$STATE/glm-invocation-before") ]] || die "no GLM invocation id"
@@ -394,6 +395,7 @@ cmd_start() {
     bind_window "$label" || die "window $label closed while waiting for the lock"
     not_kept start
     [[ -e $STATE/fenced && ! -e $STATE/aborting ]] || die "not fenced, or the window is aborting"
+    [[ $(cat "$STATE/kit" 2>/dev/null) == "$KIT" ]] || die "window $LABEL was opened by another kit; start it from that kit"
     local core0 core1 out i ok=0 head="" worker=""
     core0=$(core_of here 0); core1=$(core_of peer_probe 1)
     printf '%s\n' "$core0" > "$STATE/core-path-0"; printf '%s\n' "$core1" > "$STATE/core-path-1"
@@ -595,7 +597,7 @@ restore_locked() {  # REASON; the caller holds the lock and has bound the window
             experiment_failed "$reason"
             exit 1
         fi
-        rm -f "$STATE/fenced" "$LABEL_FILE"
+        rm -f "$STATE/fenced" "$LABEL_FILE" || { log "RESTORE INCOMPLETE: could not remove the window label"; exit 1; }
         touch "$STATE/stopped"
         [[ -n ${DSV41_IN_SUPERVISE:-} ]] || systemctl --user stop dsv41-lil-supervise.service 2>/dev/null || true
         log "candidate stopped on both nodes; GLM not started (GLM_RETURN=0); window $LABEL closed ($reason)"
@@ -618,7 +620,7 @@ restore_locked() {  # REASON; the caller holds the lock and has bound the window
         touch "$STATE/restore-incomplete"
         exit 1
     fi
-    rm -f "$STATE/fenced" "$LABEL_FILE"
+    rm -f "$STATE/fenced" "$LABEL_FILE" || { log "RESTORE INCOMPLETE: could not remove the window label"; exit 1; }
     touch "$STATE/restored"
     [[ -n ${DSV41_IN_SUPERVISE:-} ]] || systemctl --user stop dsv41-lil-supervise.service 2>/dev/null || true
     log "GLM T restored and healthy; healers re-armed; window $LABEL closed ($reason)"
@@ -792,6 +794,9 @@ cmd_serve() {  # [--auto] the rest of a fenced, downloading window, ending in ke
     if (( auto )) || ! bind_window; then  # no open window: this controller owns the fence and the downloads too
         ( cmd_fence ) || { rc=$?; (( rc == 3 )) || experiment_failed abort-fence-failed; exit 1; }
         steps=(download "${steps[@]}")
+    else  # continuing an open window: only the kit that fenced it, and never an automatic start
+        [[ $(cat "$STATE/kit" 2>/dev/null) == "$KIT" ]] || die "window $LABEL was opened by another kit; continue it from that kit"
+        [[ ! -e $STATE/auto ]] || die "window $LABEL is an automatic start; only its watchdog continues it"
     fi
     need_window
     [[ -e $STATE/fenced ]] || die "not fenced"
@@ -847,16 +852,24 @@ wait_check_done() {  # wait for a running watchdog check (never kill one), with 
 }
 
 cmd_arm() {  # production: the watchdog timer, pinned to this staged kit, enabled for every boot
-    local d="$HOME/.config/systemd/user"
+    # DSV41_RECOVERING: units only (recovery installed and checked the record itself, or something serves).
+    # DSV41_ADOPT=TOKEN: verify the serving candidate's install, keep the old record until the commit.
+    local d="$HOME/.config/systemd/user" why
     [[ $KIT == "$R/kit/"* ]] || die "arm only from a staged kit under $R/kit (never from a checkout)"
     tx_lock 60 || die "a recovery or another production change holds the production lock"
     [[ ! -e $EXP || -n ${DSV41_RECOVERING:-}${DSV41_ADOPT:-} ]] \
         || die "an experiment is open: use 'window.sh experiment end' (known-good) or 'experiment adopt' (candidate)"
     [[ $(loginctl show-user "$CLUSTER_USER" -p Linger --value 2>/dev/null) == yes ]] || die "linger is off on the head"
     [[ $(peer loginctl show-user "$CLUSTER_USER" -p Linger --value 2>/dev/null) == yes ]] || die "linger is not confirmed on the worker"
-    # The known-good manifest is this kit's own install on both nodes, prepared before anything is enabled.
-    { local_fn install_node && peer_fn install_node; } >/dev/null || die "install of this kit failed on a node"
-    record_known_good "$KG.next" || die "could not prepare the known-good record"
+    if [[ -z ${DSV41_RECOVERING:-} ]]; then
+        if [[ -z ${DSV41_ADOPT:-} ]]; then  # an ordinary arm installs this kit on both nodes, under the window lock
+            mkdir -p "$R/windows" || die "cannot create $R/windows"
+            lock_wait 60 || die "another controller command holds the window lock"
+            { local_fn install_node && peer_fn install_node; } >/dev/null || die "install of this kit failed on a node"
+            exec 9>&-
+        fi
+        record_known_good "$KG.next" || die "could not prepare the known-good record"
+    fi
     # Re-arming (a kit upgrade): let a running check of the old kit finish first.
     systemctl --user stop dsv41-watchdog.timer 2>/dev/null || true
     stopped "$(unit_state here dsv41-watchdog.timer)" || die "the previous watchdog timer did not stop"
@@ -867,11 +880,20 @@ cmd_arm() {  # production: the watchdog timer, pinned to this staged kit, enable
     { service_unit > "$d/.dsv41-watchdog.service.tmp" && mv "$d/.dsv41-watchdog.service.tmp" "$d/dsv41-watchdog.service"; } \
         || die "could not write the service unit"
     systemctl --user daemon-reload || die "daemon-reload failed"
-    [[ -n ${DSV41_RECOVERING:-} ]] || rm -f "$KG" || die "could not retire the previous known-good record"  # experiments refuse until this arm is confirmed
+    # Outside an experiment the old record is retired first, so experiments refuse until this arm is
+    # confirmed. Inside one (recovery, adoption) it stays: it is what the recovery restores.
+    [[ -n ${DSV41_RECOVERING:-}${DSV41_ADOPT:-} ]] || rm -f "$KG" || die "could not retire the previous known-good record"
     systemctl --user enable --now dsv41-watchdog.timer || die "could not enable the watchdog timer"
     systemctl --user is-enabled --quiet dsv41-watchdog.timer || die "watchdog timer is not enabled"
     [[ $(unit_state here dsv41-watchdog.timer) == active ]] || die "watchdog timer is not active"
+    if [[ -n ${DSV41_RECOVERING:-} ]]; then log "production re-armed with the known-good kit $KIT"; return 0; fi
+    if [[ -n ${DSV41_ADOPT:-} ]]; then  # the commit: the candidate window re-checked under the window lock
+        lock_wait 60 || die "window lock busy; adoption not committed (the recovery deadline still restores $(kg_get kit))"
+        why=$(adopt_blocked "$ADOPT_LABEL")
+        [[ -z $why ]] || die "adoption not committed: $why (the recovery deadline still restores $(kg_get kit))"
+    fi
     mv "$KG.next" "$KG" || die "production armed, but the known-good record was not published (experiments refuse to begin)"
+    [[ -z ${DSV41_ADOPT:-} ]] || exec 9>&-
     log "production armed (a first check runs now when ${WATCHDOG_BOOT_S}s since start have passed): every ${WATCHDOG_EVERY_S}s and ${WATCHDOG_BOOT_S}s after boot (kit $KIT)"
 }
 
@@ -1056,13 +1078,15 @@ record_known_good() {  # FILE: the launch manifest of this kit (both nodes alrea
         echo "revision=$REVISION"
         echo "deployment=$DEPLOYMENT"
         echo "armed=$(date -u +%FT%TZ)"
+        echo "adopt=${DSV41_ADOPT:-}"
     } > "$1"
 }
 
 kg_get() { sed -n "s/^$1=//p" "$KG" 2>/dev/null; }  # KEY -> value from the known-good record
 
-armed_kit() {  # -> the staged kit the enabled production watchdog runs; fails when production is disarmed
+armed_kit() {  # -> the staged kit the enabled, running production watchdog runs; fails otherwise
     systemctl --user is-enabled --quiet dsv41-watchdog.timer || return 1
+    [[ $(unit_state here dsv41-watchdog.timer) == active ]] || return 1
     sed -n 's|^ExecStart=/bin/bash \(.*\)/window\.sh watchdog$|\1|p' "$HOME/.config/systemd/user/dsv41-watchdog.service"
 }
 
@@ -1117,8 +1141,15 @@ flare_procs() {  # WHERE -> none | running | unknown, for any flare run or downl
     procs "$1" "$R/bin/.*/flare (run|download)"
 }
 
-known_good_window() {  # the bound window is an automatic start of this (known-good) kit that is not closing
-    [[ $(cat "$STATE/kit" 2>/dev/null) == "$KIT" && -e $STATE/auto && ! -e $STATE/aborting ]]
+known_good_window() {  # the bound window is an automatic start of this (known-good) kit, this boot, not closing
+    [[ $(cat "$STATE/kit" 2>/dev/null) == "$KIT" && -e $STATE/auto && ! -e $STATE/aborting && $(window_boot) == this ]]
+}
+
+adopt_blocked() {  # LABEL -> why that window cannot be adopted by this kit now; nothing when it can
+    bind_window "$1" || { echo "window $1 is no longer open"; return; }
+    [[ $(cat "$STATE/kit" 2>/dev/null) == "$KIT" ]] || { echo "window $LABEL was not started by this kit ($KIT)"; return; }
+    [[ -e $STATE/kept ]] || { echo "the candidate window $LABEL is not kept"; return; }
+    keep_blocked
 }
 
 cmd_experiment_begin() {  # [DURATION]: 10m to 72h, default EXPERIMENT_MAX_S
@@ -1171,18 +1202,21 @@ cmd_experiment_end() {
 }
 
 cmd_experiment_adopt() {  # owner go only: the serving candidate becomes the known-good arm
-    local why
+    local why token
+    [[ $KIT == "$R/kit/"* ]] || die "adopt only from a staged kit under $R/kit (never from a checkout)"
     tx_lock 60 || die "a recovery or another production change holds the production lock"
     [[ -e $EXP ]] || die "no experiment is open"
     ! present dsv41-recovery.service || die "a recovery is running"
     [[ ! -e $R/production/recovering ]] || die "a recovery is in progress (window.sh experiment status)"
     bind_window || die "no candidate window is open"
-    [[ $(cat "$STATE/kit" 2>/dev/null) == "$KIT" ]] || die "window $LABEL was not started by this kit ($KIT)"
-    [[ -e $STATE/kept ]] || die "the candidate window $LABEL is not kept"
-    why=$(keep_blocked); [[ -z $why ]] || die "not adopting: $why"
-    # Recorded first, so a recovery after a crash finishes this adoption instead of undoing it.
-    { { cat "$EXP" && echo "adopting=$KIT"; } > "$EXP.tmp" && mv "$EXP.tmp" "$EXP"; } || die "could not record the adoption"
-    DSV41_ADOPT=1 cmd_arm
+    ADOPT_LABEL=$LABEL
+    why=$(adopt_blocked "$ADOPT_LABEL"); [[ -z $why ]] || die "not adopting: $why"
+    # Recorded first with a fresh token. The arm writes the token into the new record at its commit, so a
+    # recovery after a crash finishes a committed adoption and rolls back any other (same kit included).
+    token="$(date +%s)-$$-$RANDOM"
+    { { grep -v '^adopt' "$EXP" || true; printf 'adopting=%s\nadopt_token=%s\n' "$KIT" "$token"; } > "$EXP.tmp" \
+        && mv "$EXP.tmp" "$EXP"; } || die "could not record the adoption"
+    DSV41_ADOPT=$token cmd_arm
     rm -f "$EXP"
     recovery_disable || die "candidate armed, but the recovery units are still enabled; run 'window.sh recover' from $(kg_get kit)"
     log "experiment adopted: $KIT is the known-good arm; window $LABEL keeps serving"
@@ -1221,28 +1255,46 @@ recover_launch() {  # 0 launched; 1 retry later; 2 a person must look (cap reach
 }
 
 cmd_recover() {  # exit 0: done, or a person must look; non-zero: systemd runs it again after RECOVER_RETRY_S
-    local deadline cfg wcfg why adopting rc
+    local deadline cfg wcfg why adopting token tries rc
     mkdir -p "$R/windows" "$R/production" || return 1
     tx_lock 900 || { rc_note "the production lock is busy; retrying"; return 1; }
     if [[ ! -e $EXP ]]; then
         rc_note "no experiment open; disabling the recovery units"
+        rm -f "$R/production/recovering" || { rc_note "could not remove the recovering marker; retrying"; return 1; }
         recovery_disable || { rc_note "could not confirm the recovery units disabled; retrying"; return 1; }
         return 0
     fi
-    adopting=$(sed -n 's/^adopting=//p' "$EXP")
-    if [[ -n $adopting && $(kg_get kit) == "$adopting" ]]; then  # an adoption that stopped after arming
-        rm -f "$EXP" "$R/production/recovering"
-        rc_note "finished the adoption of $adopting"
-        recovery_disable || return 1
-        return 0
+    adopting=$(sed -n 's/^adopting=//p' "$EXP" | tail -n 1)
+    token=$(sed -n 's/^adopt_token=//p' "$EXP" | tail -n 1)
+    if [[ -n $adopting ]]; then
+        if [[ -n $token && $(kg_get adopt) == "$token" && $(kg_get kit) == "$adopting" ]]; then  # committed
+            [[ $(armed_kit) == "$adopting" ]] || systemctl --user enable --now dsv41-watchdog.timer || true
+            [[ $(armed_kit) == "$adopting" ]] \
+                || { rc_note "ATTENTION: adoption of $adopting committed, but its watchdog is not running; retrying"; return 1; }
+            rm -f "$EXP" "$R/production/recovering" || return 1
+            rc_note "finished the adoption of $adopting"
+            recovery_disable || return 1
+            return 0
+        fi
+        rc_note "adoption of $adopting was not committed; restoring the known-good arm instead"
+        rc=0; grep -v '^adopt' "$EXP" > "$EXP.tmp" || rc=$?  # 1: no other line, still a valid marker
+        { (( rc <= 1 )) && mv "$EXP.tmp" "$EXP"; } || return 1
     fi
     [[ $(kg_get kit) == "$KIT" ]] || { rc_note "ATTENTION: $KIT is not the known-good kit $(kg_get kit); a person must look"; return 0; }
     # Fail closed while a host is unreachable; recovery time counts from when both answer.
     peer systemctl --user show-environment >/dev/null 2>&1 || { rc_note "ATTENTION: worker unreachable; recovery waits for it"; return 1; }
     touch "$R/production/recovering" || return 1  # from here on, manual fences refuse
-    # 1. Any window that is not an automatic start of this kit is stopped through the safe restore.
+    # Barrier: a fence that passed the marker check before it existed has published its window once the
+    # window lock is ours, so step 1 sees it; any later manual fence refuses.
+    lock_wait 600 || { rc_note "the window lock is busy; retrying"; return 1; }
+    exec 9>&-
+    # 1. Any window that is not an automatic start of this kit in this boot is stopped through the safe restore.
     if bind_window && ! known_good_window; then
-        ( cmd_restore watchdog-recovery ) || { rc_note "restore of $LABEL incomplete; retrying"; return 1; }
+        if [[ -e $STATE/restore-incomplete ]] && { ! tries=$(close_retries) || (( tries >= AUTO_CLOSE_RETRIES )); }; then
+            rc_note "ATTENTION: window $LABEL is still not closed after ${tries:-?} retries; a person must look"
+            return 0
+        fi
+        ( cmd_restore watchdog-recovery "$LABEL" ) || { rc_note "restore of $LABEL incomplete; retrying"; return 1; }
         if bind_window; then rc_note "window $LABEL still open after the restore; retrying"; return 1; fi
     fi
     if ! bind_window && ! present dsv41-lil-serve.service; then
@@ -1266,13 +1318,17 @@ cmd_recover() {  # exit 0: done, or a person must look; non-zero: systemd runs i
         systemctl --user start dsv41-watchdog.service || true  # its check starts the recipe within its budget
     fi
     if ! bind_window && ! present dsv41-lil-serve.service; then  # budget spent or check failed: recovery's own start
+        ! closing || { rc_note "a close is running; retrying"; return 1; }
         why=$(start_facts); [[ -z $why ]] || { rc_note "ATTENTION: not starting: $why; retrying"; return 1; }
         rc=0; recover_launch || rc=$?
         (( rc != 2 )) || return 0
         (( rc == 0 )) || return 1
     fi
     deadline=$((SECONDS + RECOVER_SERVE_S))
-    while present dsv41-lil-serve.service && (( SECONDS < deadline )); do sleep 15; done
+    while present dsv41-lil-serve.service && (( SECONDS < deadline )); do
+        if bind_window && ! known_good_window; then rc_note "window $LABEL is not a known-good start; retrying"; return 1; fi
+        sleep 15
+    done
     # 4. Verify: an automatic start of this kit, kept, a smoke that passed for this start, /health ok,
     #    the recorded executable on both ranks (identity already matched the live argv to this kit's render).
     if ! bind_window || ! known_good_window || [[ ! -e $STATE/kept || ! $STATE/smoke-ok -nt $STATE/started ]] \
