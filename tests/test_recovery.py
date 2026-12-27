@@ -40,7 +40,7 @@ peer() {
 }
 peer_probe() { call peer_probe "$@"; [[ $1 != pgrep ]] || return 1; }
 date() { if [[ $* == *-d* ]]; then echo "2026-12-27 10:00:00 UTC"; else command date "$@"; fi; }
-CFG=cfghash
+CFG=$(config_text | command sha256sum | cut -d' ' -f1)  # the config install writes
 """
 
 
@@ -97,6 +97,9 @@ def test_fence_opens_a_window_that_records_its_kit_when_both_nodes_agree(tmp_pat
     ("", "another controller command holds the lock"),
     ("DSV41_AUTO=1; ", "not armed with this kit"),  # disarmed
     ("DSV41_AUTO=1; echo \"$R/kit/other\" > \"$R/state/armed\"; ", "not armed with this kit"),
+    # an adoption that died after enabling its watchdog: armed with this kit, but not the known-good one
+    ("DSV41_AUTO=1; echo \"$KIT\" > \"$R/state/armed\"; touch \"$EXP\"; echo kit=/elsewhere > \"$KG\"; ",
+     "not the known-good kit"),
 ])
 def test_fence_refusals_exit_3_and_touch_nothing(tmp_path, setup, message):
     env = {"FLOCK_RC": "1"} if "lock" in message else {}
@@ -265,8 +268,8 @@ def test_a_failed_arm_leaves_no_stale_known_good_record(tmp_path, env):
 
 # --- P0-1: the recovery transaction, fault by fault -----------------------------------------------
 
-RECOVER = SYSTEMCTL + known_good() + ARMED + r"""
-touch "$EXP"
+RECOVER = SYSTEMCTL + 'if [[ ! -e $R/state/init ]]; then  # first run only: state carries over between runs\n' + \
+    known_good() + ARMED + 'touch "$EXP" "$R/state/init"\nfi\n' + r"""
 sha256sum() {
     case ${1:-} in
         "$R/config.toml") echo "${HEAD_CFG:-$CFG}  $1" ;;
@@ -550,15 +553,20 @@ def test_adopt_with_the_real_arm_publishes_the_candidate_record_with_its_token(t
     assert not any(c.startswith(("local_fn", "peer_fn")) for c in calls(tmp_path))  # verified, not reinstalled
 
 
-@pytest.mark.parametrize(("env", "message"), [
-    ({"ENABLE_RC": "1"}, "watchdog timer not enabled and running"),
-    ({"BLOCK_SECOND": "1"}, "adoption not committed"),  # the candidate failed while the arm ran
+@pytest.mark.parametrize(("env", "message", "enabled"), [
+    ({"ENABLE_RC": "1"}, "watchdog timer not enabled and running", False),
+    ({"BLOCK_AT": "2"}, "adoption not committed", False),  # the candidate failed before the commit
+    ({"BLOCK_AT": "3"}, "watchdog timer not enabled and running", True),  # ... after the enable, before publishing
 ])
-def test_an_interrupted_adoption_keeps_the_old_record_and_recovery_rolls_it_back(tmp_path, env, message):
-    blocked = ('keep_blocked() { if [[ -n ${BLOCK_SECOND:-} && -e $R/state/checked ]]; then echo "the window is aborting"; '
-               'else touch "$R/state/checked"; fi; }; ')
+def test_an_interrupted_adoption_keeps_the_old_record_and_recovery_rolls_it_back(tmp_path, env, message, enabled):
+    blocked = ('keep_blocked() { echo x >> "$R/state/checks"; '
+               '[[ $(wc -l < "$R/state/checks") -ne ${BLOCK_AT:-0} ]] || echo "the window is aborting"; }; ')
     r = bash(tmp_path, ADOPT + blocked + 'make_window "$KIT" ""; cmd_experiment_adopt', REAL_ARM="1", **env)
     assert r.returncode == 1 and message in r.stderr
+    log = calls(tmp_path)
+    enable, disable = "systemctl --user enable --now dsv41-watchdog.timer", "systemctl --user disable --now dsv41-watchdog.timer"
+    if enabled:  # the candidate was armed for a moment: the failure disarms it again
+        assert disable in log[log.index(enable):]
     assert (tmp_path / "production" / "known-good").read_text().startswith(f"kit={tmp_path}/kit/known\n")
     marker = (tmp_path / "production" / "experiment").read_text()
     assert f"adopting={tmp_path}/kit/candidate" in marker
@@ -567,6 +575,26 @@ def test_an_interrupted_adoption_keeps_the_old_record_and_recovery_rolls_it_back
     recover(tmp_path, 'rm -f "$R/calls"\n', expect=0, REAL_ARM="1", SERVE_OK="1", WATCHDOG_SERVES="1")
     assert "was not committed" in log_text(tmp_path) and "recovered: known-good" in log_text(tmp_path)
     assert (tmp_path / "state" / "armed").read_text().strip() == f"{tmp_path}/kit/known"
+
+
+def test_adopt_refuses_to_retoken_a_committed_adoption(tmp_path):
+    setup = (known_good("$R/kit/candidate") + 'echo adopt=t1 >> "$KG"; '
+             + ADOPTING.format(kit="$R/kit/candidate").strip() + '; make_window "$KIT" ""; ')
+    r = bash(tmp_path, ADOPT + setup + "cmd_experiment_adopt", REAL_ARM="1")
+    assert r.returncode == 1 and "already committed" in r.stderr
+    assert "adopt_token=t1" in (tmp_path / "production" / "experiment").read_text()
+    assert not any("dsv41-watchdog.timer" in c for c in calls(tmp_path))
+    recover(tmp_path, 'KIT=$R/kit/known; echo "$R/kit/candidate" > "$R/state/armed"\n', expect=0)  # experiment end
+    assert "finished the adoption" in log_text(tmp_path)
+
+
+def test_arm_refuses_a_config_the_install_would_not_write(tmp_path):
+    r = bash(tmp_path, RECOVER + 'make_window "$R/kit/candidate" ""; KIT=$R/kit/candidate; '
+                                 'DSV41_ADOPT=t1; ADOPT_LABEL=lil-20261227T100000Z; cmd_arm', REAL_ARM="1", HEAD_CFG="x")
+    assert r.returncode == 1 and "could not prepare the known-good record" in r.stderr
+    r = bash(tmp_path, 'CFG=edited; ' + RECOVER + 'make_window "$R/kit/candidate" ""; KIT=$R/kit/candidate; '
+                       'DSV41_ADOPT=t1; ADOPT_LABEL=lil-20261227T100000Z; cmd_arm', REAL_ARM="1", HEAD_CFG="edited")
+    assert r.returncode == 1 and "not the one install writes" in r.stderr
 
 
 def test_a_retried_adoption_keeps_one_adoption_record(tmp_path):

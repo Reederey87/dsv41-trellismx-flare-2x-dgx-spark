@@ -80,8 +80,9 @@ peer_probe() {  # peer, retried on ssh transport failure (255) only
     return 255
 }
 fn_script() {  # FUNC -> a script that runs that function with window.conf loaded and pipefail on
-    printf 'set -a\n'; cat "$KIT/window.conf"; printf 'set +a\nset -o pipefail\n'; declare -f "$1"; echo "$1"
+    printf 'set -a\n'; cat "$KIT/window.conf"; printf 'set +a\nset -o pipefail\n'; declare -f config_text "$1"; echo "$1"
 }
+config_text() { printf '[paths]\nhub_cache = "%s"\ncore_cache = "%s"\n' "$R/hf" "$R/cores"; }  # the config install writes
 peer_fn() { fn_script "$1" | "${SSH_IN[@]}" "$WORKER" bash -s; }  # FUNC on the worker
 local_fn() { fn_script "$1" | /bin/bash -s; }  # FUNC here, in a fresh bash: never under a caller's || or &&
 
@@ -150,7 +151,7 @@ install_node() {  # runs on each node with window.conf in the environment
         mv "$R/.publisher.tmp" "$R/lil-publisher.json"
     fi
     echo "$PUBLISHER_JSON_SHA256  $R/lil-publisher.json" | sha256sum -c --quiet -
-    printf '[paths]\nhub_cache = "%s"\ncore_cache = "%s"\n' "$R/hf" "$R/cores" > "$R/.config.tmp"
+    config_text > "$R/.config.tmp"
     mv "$R/.config.tmp" "$R/config.toml"
     printf '%s ok\n' "$(hostname)"
 }
@@ -259,6 +260,7 @@ cmd_fence() {
     [[ ! -s $LABEL_FILE ]] || refuse "window $(cat "$LABEL_FILE") is still open; restore it first"
     if [[ -n ${DSV41_AUTO:-} ]]; then  # an automatic start: production armed with this kit, checked under the lock
         [[ $(armed_kit) == "$KIT" ]] || refuse "production is not armed with this kit; automatic start cancelled"
+        [[ ! -e $EXP || $(kg_get kit) == "$KIT" ]] || refuse "an experiment is open and $KIT is not the known-good kit; automatic start cancelled"
     elif [[ -e $R/production/recovering ]]; then
         refuse "a recovery of the known-good arm is in progress (window.sh experiment status)"
     fi
@@ -890,9 +892,13 @@ cmd_arm() {  # production: the watchdog timer, pinned to this staged kit, enable
     fi
     if ! { systemctl --user enable --now dsv41-watchdog.timer && systemctl --user is-enabled --quiet dsv41-watchdog.timer \
         && [[ $(unit_state here dsv41-watchdog.timer) == active ]] \
+        && { [[ -z ${DSV41_ADOPT:-} ]] || [[ -z $(adopt_blocked "$ADOPT_LABEL") ]]; } \
         && { [[ -n ${DSV41_RECOVERING:-} ]] || mv "$KG.next" "$KG"; }; }; then
-        # An adoption that did not commit must not leave the candidate armed next to the recovery.
-        [[ -z ${DSV41_ADOPT:-} ]] || systemctl --user disable --now dsv41-watchdog.timer 2>/dev/null || true
+        # An adoption that did not commit must not leave the candidate armed next to the recovery:
+        # disarm it, or when that fails too, start the recovery of the known-good arm at once.
+        if [[ -n ${DSV41_ADOPT:-} ]] && ! systemctl --user disable --now dsv41-watchdog.timer 2>/dev/null; then
+            systemctl --user start --no-block dsv41-recovery.service || true
+        fi
         die "watchdog timer not enabled and running, or the known-good record not published (experiments refuse to begin)"
     fi
     [[ -z ${DSV41_ADOPT:-} ]] || exec 9>&-
@@ -1042,6 +1048,9 @@ cmd_watchdog() {  # timer-driven and short; it never tears down itself, and retu
         wd_note "window $LABEL was opened by hand in this boot; leaving it"
         return 0
     fi
+    if [[ -e $EXP && $(kg_get kit) != "$KIT" ]]; then
+        wd_note "ATTENTION: an experiment is open and this kit is not the known-good kit; not starting"; return 0
+    fi
     why=$(start_facts)
     if [[ -n $why ]]; then wd_note "ATTENTION: not starting: $why"; return 0; fi
     n=$(auto_starts) || { wd_note "ATTENTION: start record unreadable; not starting"; return 0; }
@@ -1071,6 +1080,8 @@ record_known_good() {  # FILE: the launch manifest of this kit (both nodes alrea
     cfg=$(sha256sum "$R/config.toml" | cut -d' ' -f1) && wcfg=$(peer sha256sum "$R/config.toml" | cut -d' ' -f1) \
         && bin=$(sha256sum "$BIN" | cut -d' ' -f1) && wbin=$(peer sha256sum "$BIN" | cut -d' ' -f1) || return 1
     [[ -n $cfg && $cfg == "$wcfg" ]] || { log "config.toml differs between the nodes"; return 1; }
+    # Recovery reinstalls and compares, so the record holds only a config the install reproduces.
+    [[ $cfg == "$(config_text | sha256sum | cut -d' ' -f1)" ]] || { log "config.toml is not the one install writes"; return 1; }
     [[ $bin == "$FLARE_EXE_SHA256" && $wbin == "$FLARE_EXE_SHA256" ]] || { log "flare executable digest"; return 1; }
     mkdir -p "$R/production" || return 1
     {
@@ -1216,6 +1227,10 @@ cmd_experiment_adopt() {  # owner go only: the serving candidate becomes the kno
     ! present dsv41-recovery.service || die "a recovery is running"
     [[ ! -e $R/production/recovering ]] || die "a recovery is in progress (window.sh experiment status)"
     bind_window || die "no candidate window is open"
+    token=$(sed -n 's/^adopt_token=//p' "$EXP" | tail -n 1) || die "experiment marker unreadable"
+    if [[ -n $token && $(kg_get adopt) == "$token" ]]; then
+        die "the adoption of $(kg_get kit) is already committed; 'window.sh experiment end' finishes it"
+    fi
     ADOPT_LABEL=$LABEL
     why=$(adopt_blocked "$ADOPT_LABEL"); [[ -z $why ]] || die "not adopting: $why"
     # Recorded first with a fresh token. The arm writes the token into the new record at its commit, so a

@@ -204,17 +204,21 @@ continues it with `serve`, and nobody continues an automatic start by hand.
   Neither does a manual `window.sh restore`, so the candidate can be tried again.
 - **While a recovery runs**, manual fences refuse (exit 3). An automatic start (`serve --auto`)
   always needs production armed (enabled and running) with its own kit, checked under the window
-  lock before it creates anything; during an experiment only recovery arms, and only the known-good
-  kit.
+  lock before it creates anything. While an experiment is open it also needs its kit to be the
+  known-good one (the watchdog checks this before it spends a start), so a candidate armed by an
+  adoption that died before its commit cannot start itself.
 - `window.sh experiment end` runs the recovery now. `window.sh experiment status` shows the
   marker, the units, the armed kit and the last recovery lines.
 - `window.sh experiment adopt` (owner go only) must run from the kit that started the kept window,
   with no recovery running and every keep check passing. It records the adoption with a fresh token
   first. It then verifies the candidate's install on both nodes (no reinstall while it serves) and
-  writes the candidate's watchdog units, keeping the old record. The commit runs under the window
-  lock: it re-checks the window, enables the candidate's watchdog and publishes the new record, which
-  carries the token. If any of that fails, it disarms the candidate's watchdog again. Only after the
-  commit does it disable the recovery. A recovery run after a crash finishes an adoption whose token is in the record (re-enabling
+  writes the candidate's watchdog units, keeping the old record. The record accepts only the
+  `config.toml` the install writes, so a later recovery can reproduce it. The commit runs under the
+  window lock: it re-checks the window, enables the candidate's watchdog, re-checks the window once
+  more and publishes the new record, which carries the token. If any of that fails, it disarms the
+  candidate's watchdog again, and if even that fails it starts the recovery at once. Only after the
+  commit does it disable the recovery. A second `adopt` after a committed one refuses, and
+  `experiment end` finishes it. A recovery run after a crash finishes an adoption whose token is in the record (re-enabling
   its watchdog if needed), and rolls back any other one, same kit included, to the old record.
 - `window.sh arm` refuses while an experiment is open; use `experiment end` or `experiment adopt`.
 
