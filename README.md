@@ -67,9 +67,45 @@ three repetitions, 200-token answers to short prompts; receipts in the working f
 | Time from launching the ranks to a ready API | about 2 minutes, with the core already prepared |
 | Recovery after rebooting both nodes (production armed, no login) | serving again 7 min 37 s after the head came back |
 
-For comparison, the publisher reports 7.45K tok/s prefill, 73.7 tok/s code at one request and 158
-tok/s at eight, with the model card's `-12G` reserve and its own prompts and answer lengths. We use `-10G`: with `-12G` our nodes had room
-for only 109K KV tokens, too few for a 128K prompt.
+The table above comes from our own speed matrix: short chat prompts with answers capped at 200
+tokens, and prefill prompts made of random token IDs. The publisher's figures (73.7 tok/s code, 158
+tok/s at eight requests, 7.45K tok/s prefill) come from SparkModelBench, which allows answers of up
+to 8,192 tokens and builds its prefill prompts by repeating one passage of text. The two sets of
+numbers measure different workloads and cannot be compared directly.
+
+We then ran SparkModelBench on the production server (commit `bda37d3`, with RigMark `946394fa`,
+the RigMark revision the publisher used). The publisher ran an older protocol (2) and we ran the
+current one (5), which draws fresh writing prompts each run. The publisher's server also had 16
+request slots and a Flare build from GitHub main; ours has 8 slots and the v0.7.11 release.
+So the workloads are close, not identical:
+
+| SparkModelBench | This recipe (protocol 5, 2026-12-26) | Publisher (protocol 2, 2026-12-20) |
+|---|---|---|
+| Writing, 1 request: code / prose / structured | 71.9 / 48.8 / 107.5 tok/s | 73.7 / 44.5 / 100.3 tok/s |
+| Output checks passed | 15 of 15 | 15 of 15 |
+| 8 requests at once (all tokens over wall time) | 155.6 tok/s, 0.70 s to first token | 158.0 tok/s, 0.72 s |
+| Prefill, cold, 8K / 32K / 128K / 256K | 6.48K / 7.31K / 7.53K / 7.49K tok/s | 6.36K / 7.15K / 7.46K / 7.45K tok/s |
+| Prompt NLL (lower is better) | 0.8704 | 0.8708 |
+
+Code writing and eight-request throughput are within 3% of the publisher's figures, and cold
+prefill is within 3% at every length. Prose and structured writing were faster in our run. This
+model package fixes the sampling temperature at 1.0, and the prompts and answer lengths differ, so
+single runs vary. We see no sign of a speed regression. Our own matrix reads lower on prefill (6.9K
+at 128K), perhaps because random token IDs, unlike repeated text, miss the Engram row cache. We
+have not tested that.
+
+**Why `-10G` here and `-12G` on the model card.** Flare sizes the KV cache from Linux
+`MemAvailable`. From that it subtracts the `--memory-limit` reserve and about 1.1 GiB of buffers
+it allocates later, mostly the 1 GiB Engram cache. This kit expects `vm.min_free_kbytes` = 1 GiB
+on both nodes, because a GB10 can hard-reset when memory runs out; the preflight and the automatic
+start refuse other values. That kernel reserve contributes to the gap between free and available
+memory: when Flare planned its cache, our nodes had 14.6 GiB free but only 13.2 GiB available. With the card's `-12G`
+on top of it, only 0.12 GiB was left for KV (109K tokens, too few for a 128K prompt). With `-10G`
+the cache holds 2.49M tokens; the card reports 2.32M at `-12G`. The publisher's kernel settings are
+not published, so we can't say exactly how much headroom matches. If you keep the stock
+`vm.min_free_kbytes`, start from the card's `-12G`: set `MEMORY_LIMIT=-12G` and set
+`MIN_FREE_KBYTES` in `window.conf` to the value both nodes report. Then check the KV pool and the
+lowest available memory in the startup log and under load before you rely on it.
 
 ### What the kit adds around the engine
 
@@ -174,6 +210,8 @@ This kit stands on other people's work. Thank you to:
 - **Joshua Cartu** for the WARMIND DGX Spark guide, whose zero-swap memory reserve this recipe uses.
 - **eidonix (D-Rock)** for the PRQ GB10 Flare package and its published DGX Spark measurements,
   which served as a reference point.
+- **Enntity** for SparkModelBench and **Alex Ellis (OpenFaaS Ltd)** for RigMark, the benchmark
+  used to compare this recipe with the publisher's run.
 
 Licences and the per-component list are in `CREDITS.md` and `NOTICE`. This kit's own licence:
 Apache-2.0.

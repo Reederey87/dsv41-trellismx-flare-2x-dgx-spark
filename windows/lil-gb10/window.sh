@@ -179,7 +179,7 @@ facts_problem() {  # HEAD_FACTS WORKER_FACTS [units] -> prints the first problem
         if grep -q '=ERR$' <<<"$side"; then echo "a probe failed: $(grep '=ERR$' <<<"$side" | paste -sd' ')"; return; fi
         grep -qx "bin=$FLARE_EXE_SHA256" <<<"$side" || { echo "flare executable digest"; return; }
         grep -qx "publisher=$PUBLISHER_JSON_SHA256" <<<"$side" || { echo "publisher profile digest"; return; }
-        grep -qx "min_free_kbytes=$MIN_FREE_KBYTES" <<<"$side" || { echo "vm.min_free_kbytes is not $MIN_FREE_KBYTES"; return; }
+        grep -qx "min_free_kbytes=$MIN_FREE_KBYTES" <<<"$side" || { echo "vm.min_free_kbytes is not $MIN_FREE_KBYTES (MEMORY_LIMIT assumes it; see window.conf)"; return; }
         free=$(sed -n 's/^disk_free_gb=//p' <<<"$side"); used=$(sed -n 's/^cores_gb=//p' <<<"$side")
         [[ $free =~ ^[0-9]+$ && $used =~ ^[0-9]+$ ]] || { echo "disk probe unreadable"; return; }
         (( free + used >= DISK_NEED_GB )) || { echo "disk: ${free}G free + ${used}G downloaded < ${DISK_NEED_GB}G"; return; }
