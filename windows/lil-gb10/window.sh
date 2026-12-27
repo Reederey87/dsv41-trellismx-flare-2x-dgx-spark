@@ -16,7 +16,8 @@
 #   arm | disarm   production: install and enable the dsv41-watchdog timer (pinned to this staged kit),
 #                  or disable it and wait for a running check to finish; serving is left as it is
 #   watchdog       (unit dsv41-watchdog, from the timer) close a window left stale by a reboot or a dead
-#                  supervisor, then start `serve --auto` when no window is open, within the start budget
+#                  supervisor, then start `serve --auto` when no window is open, within the start budget; on a
+#                  kept window it brings the client gate in line with its rule (it may close or open it)
 #   units          print the watchdog timer and service unit files that arm installs
 #   experiment begin [DURATION] | end | adopt | status   the recovery transaction around every experiment:
 #                  begin registers a persistent deadline (and a boot-time run) that restores the
@@ -25,6 +26,14 @@
 #   recover        (unit dsv41-recovery, known-good kit only) stop the candidate, restore the known-good
 #                  config, arm and start the known-good kit, verify it serves, then end the experiment
 #   close REASON LABEL  (watchdog only, in a dsv41-lil-abort-watchdog-* unit) the safe restore of LABEL
+#   ingress open|close|status  the client gate (127.0.0.1:INGRESS_PORT -> API_PORT): open only for the kept,
+#                  healthy known-good arm outside an experiment and a bench; closed by every fence, restore,
+#                  experiment begin and night, and bound to rank 0's unit (stopping that rank stops the gate)
+#   night | resume  planned stop: no automatic start until the next boot, gate closed, serving stopped;
+#                  resume undoes it without a reboot
+#   inspect OUTDIR CORE0 CORE1  flare inspect --all --json of each rank's own core, under the window lock,
+#                  only with no window open and no flare process (after experiment begin or night);
+#                  both files appear together in a new OUTDIR/inspect-<UTC time>/ folder (one rename)
 #   keep           start the health supervisor, disarm the dead-man timer, mark the window kept
 #   supervise LABEL  (unit dsv41-lil-supervise) after keep, restore GLM T when a rank, the head
 #                  watchdog or /health stays down; exits when the window closes
@@ -38,7 +47,7 @@
 #
 # Safety model: two locks. The window lock (windows/.lock) serialises every window change and is held
 # through the whole fence and restore. The production lock (production/.lock) serialises begin, adopt,
-# recover, arm and disarm; a holder takes the window lock only briefly, after it (never the reverse).
+# recover, arm, disarm, night and resume; a holder takes the window lock only briefly, after it (never the reverse).
 # Restore never starts GLM until the candidate is confirmed gone on both nodes. Each
 # rank is bound (BindsTo) to its own node's memory watchdog and capped at RANK_MAX_S, so it
 # cannot outlive the watchdog. With production armed, the dsv41-watchdog timer runs after a reboot:
@@ -53,6 +62,7 @@ set +a
 LABEL_FILE="$R/windows/current"
 KG="$R/production/known-good"   # the launch manifest `arm` records; recovery restores this arm
 EXP="$R/production/experiment"  # present while an experiment is open
+INHIBIT="/run/user/$(id -u)/dsv41-no-auto-start"  # set by `night`; tmpfs, so it ends with the boot
 SSH_IN=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3)
 CANDIDATE="$R/bin/.*/flare run"
 GLM_PROC="$GLM_ROOT/.*/flare run"
@@ -264,6 +274,9 @@ cmd_fence() {
     elif [[ -e $R/production/recovering ]]; then
         refuse "a recovery of the known-good arm is in progress (window.sh experiment status)"
     fi
+    [[ ! -e $INHIBIT ]] || refuse "starts are off for this boot (window.sh night); 'window.sh resume' first"
+    # Nothing starts behind an open gate: it opens again only for a kept known-good window (ingress_sync).
+    ingress_close || refuse "the client gate did not close"
     # Node facts (kernel reserve, digests, disk, strays) on every start, manual serve included (TODO P1-9b).
     why=$(start_facts); [[ -z $why ]] || die "not fencing: $why"
     label="lil-$(date -u +%Y%m%dT%H%M%SZ)"
@@ -514,12 +527,28 @@ cmd_smoke() {
     touch "$STATE/smoke-ok"
 }
 
-cmd_bench() {
-    need_window
+cmd_bench() {  # receipts carry no client traffic: the gate stays closed from start to end
+    local out label rc=0
+    need_window; label=$LABEL
+    # Admission under the window lock: refuse an open gate before anything is published, then hold the
+    # window's bench lock (fd 6) for the bench's lifetime. bench.py inherits fd 6, so the gate stays
+    # closed while it runs even if this shell dies; a second bench of the same window is refused.
+    { lock_wait 60 && bind_window "$label"; } || die "could not bind window $label"
+    if gate_listening; then
+        exec 9>&-
+        die "the client gate is open; benchmark inside an experiment (window.sh experiment begin) so the receipt has no client requests"
+    fi
+    { exec 6>"$STATE/.bench.lock" && flock -n 6; } 2>/dev/null || { exec 9>&-; die "another bench of window $label runs"; }
+    exec 9>&-
+    out="$STATE/bench-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
     /usr/bin/python3 "$KIT/bench.py" --base "http://127.0.0.1:$API_PORT" --tokenizer "$R/tokenizer.json" \
         --model "$SERVED_NAME" --slot-cap "$MAX_CONCURRENCY" --reps "$BENCH_REPS" \
-        --decode-tokens "$BENCH_DECODE_TOKENS" --seed "$BENCH_SEED" \
-        --out "$STATE/bench-$(date -u +%Y%m%dT%H%M%SZ).jsonl" "$@"
+        --decode-tokens "$BENCH_DECODE_TOKENS" --seed "$BENCH_SEED" --out "$out" "$@" || rc=$?
+    (( rc == 0 )) || die "bench failed (rc $rc)"
+    ! gate_listening || die "the client gate is open after the bench; $out may hold client requests"
+    bind_window "$label" || die "window $label closed during the bench; $out is not a receipt of a stable window"
+    log "bench: client gate closed throughout ($out)"
+    exec 6>&-  # the gate may open again from here
 }
 
 stop_candidate() {  # 0 only when the candidate is positively gone on both nodes
@@ -575,6 +604,7 @@ restore_locked() {  # REASON; the caller holds the lock and has bound the window
     local reason=$1 problems=() after
     log "restore ($reason)"
     touch "$STATE/aborting" 2>/dev/null || true
+    ingress_close || log "ATTENTION: the client gate did not close (continuing the restore)"
     [[ -n ${DSV41_IN_WINDOW:-} ]] || systemctl --user stop dsv41-lil-window.service dsv41-lil-serve.service 2>/dev/null || true
     systemctl --user stop dsv41-lil-dl0.service 2>/dev/null || true
     peer_probe systemctl --user stop dsv41-lil-dl1.service 2>/dev/null || true
@@ -681,7 +711,7 @@ keep_blocked() {  # prints why keeping is not safe now; prints nothing when it i
         [[ $(unit_state peer_probe "$u") == active ]] || { echo "worker $u is not active"; return; }
     done
     stopped "$(unit_state here dsv41-lil-deadline.service)" || { echo "the dead-man restore is running"; return; }
-    units=$(systemctl --user list-units --plain --no-legend --state=active,activating 'dsv41-lil-abort-*') \
+    units=$(systemctl --user list-units --plain --no-legend --state=active,activating,deactivating 'dsv41-lil-abort-*') \
         || { echo "cannot list abort units"; return; }
     [[ -z $units ]] || { echo "an abort is queued"; return; }
     glm_stopped || { echo "GLM T is not confirmed stopped"; return; }
@@ -809,7 +839,11 @@ cmd_serve() {  # [--auto] the rest of a fenced, downloading window, ending in ke
             exit 1
         fi
     done
-    if (( auto )); then log "serve --auto complete: candidate serving (no bench)"; return 0; fi
+    if (( auto )); then
+        log "serve --auto complete: candidate serving (no bench)"
+        ingress_sync || log "client gate not opened now (the watchdog retries)"
+        return 0
+    fi
     /bin/bash "$SELF" bench || { log "bench failed; candidate left serving (see the bench receipt)"; exit 1; }
     log "serve complete: candidate serving, bench receipt written"
 }
@@ -861,6 +895,8 @@ cmd_arm() {  # production: the watchdog timer, pinned to this staged kit, enable
     tx_lock 60 || die "a recovery or another production change holds the production lock"
     [[ ! -e $EXP || -n ${DSV41_RECOVERING:-}${DSV41_ADOPT:-} ]] \
         || die "an experiment is open: use 'window.sh experiment end' (known-good) or 'experiment adopt' (candidate)"
+    [[ ! -e $INHIBIT || -n ${DSV41_RECOVERING:-}${DSV41_ADOPT:-} ]] \
+        || die "starts are off for this boot (window.sh night); 'window.sh resume' first"
     [[ $(loginctl show-user "$CLUSTER_USER" -p Linger --value 2>/dev/null) == yes ]] || die "linger is off on the head"
     [[ $(peer loginctl show-user "$CLUSTER_USER" -p Linger --value 2>/dev/null) == yes ]] || die "linger is not confirmed on the worker"
     if [[ -z ${DSV41_RECOVERING:-} ]]; then
@@ -964,7 +1000,7 @@ present() {  # UNIT -> 0 when it runs or is about to (a Restart= pause counts); 
 
 closing() {  # 0 when a watchdog or memory-watchdog close (dsv41-lil-abort-*) runs or cannot be ruled out
     local units
-    units=$(systemctl --user list-units --plain --no-legend --state=active,activating 'dsv41-lil-abort-*') || return 0
+    units=$(systemctl --user list-units --plain --no-legend --state=active,activating,deactivating 'dsv41-lil-abort-*') || return 0
     [[ -n $units ]]
 }
 
@@ -1007,9 +1043,10 @@ start_facts() {  # prints why a start must wait; nothing when both nodes pass (f
     facts_problem "$head" "$worker"
 }
 
-cmd_watchdog() {  # timer-driven and short; it never tears down itself, and returns 0 so the timer keeps running
+cmd_watchdog() {  # timer-driven and short; it never stops serving itself (only the client gate), and returns 0
     local n why tries
     mkdir -p "$R/windows"
+    if [[ -e $INHIBIT ]]; then wd_note "automatic starts are off for this boot (window.sh night)"; return 0; fi
     if present dsv41-lil-serve.service; then wd_note "a serve is running"; return 0; fi
     if closing; then wd_note "a close is running"; return 0; fi
     lock_free || { wd_note "a controller command holds the lock"; return 0; }
@@ -1034,7 +1071,11 @@ cmd_watchdog() {  # timer-driven and short; it never tears down itself, and retu
             unknown) wd_note "ATTENTION: cannot tell when window $LABEL was opened; leaving it"; return 0 ;;
         esac
         if [[ -e $STATE/kept ]]; then
-            if present dsv41-lil-supervise.service; then wd_note "kept and supervised: $LABEL"; return 0; fi
+            if present dsv41-lil-supervise.service; then
+                ingress_sync || true  # the gate follows the window: open for the known-good arm only
+                wd_note "kept and supervised: $LABEL; client gate $(unit_state here dsv41-ingress.socket)"
+                return 0
+            fi
             # The supervisor's own thresholds decide health; the watchdog never judges a kept window.
             if systemd-run --user --collect --unit dsv41-lil-supervise -p Restart=on-failure -p RestartSec=10 \
                 /bin/bash "$SELF" supervise "$LABEL"; then
@@ -1063,6 +1104,169 @@ cmd_watchdog() {  # timer-driven and short; it never tears down itself, and retu
         wd_note "ATTENTION: could not launch serve --auto (the start still counts)"; return 0
     fi
     wd_note "no open window: started serve --auto (automatic start $((n + 1)) of $AUTO_STARTS_MAX in $((AUTO_START_WINDOW_S / 3600)) h)"
+}
+
+# --- Client gate, night stop and core inspection (TODO P0-4, P0-2) ------------------------------
+# Clients reach the server only through INGRESS_PORT: a transient systemd-socket-proxyd forward to
+# API_PORT that the controller opens for the known-good arm alone. Both gate units are bound
+# (BindsTo) to rank 0's unit, so whatever stops that rank (any controller version, an abort, the
+# memory watchdog) takes the gate down with it, and the gate cannot outlive the arm it was opened
+# for. Transient units vanish at a reboot, so every boot starts with the gate closed. Benchmarks
+# talk to API_PORT directly.
+
+gate_listening() {  # 0 when something listens on the gate port; an unreadable socket table counts as listening
+    local out
+    out=$(ss -ltnH "sport = :$INGRESS_PORT" 2>/dev/null) || return 0
+    [[ -n $out ]]
+}
+
+gate_serves() {  # 0 when /health answers ok through the gate (end to end, not just a listening socket)
+    local body
+    body=$(curl -fsS -m 10 "http://127.0.0.1:$INGRESS_PORT/health" 2>/dev/null) || return 1
+    [[ $body == '{"status":"ok"}' ]]
+}
+
+ingress_close() {  # stop the forward (open client connections end too); 0 only when nothing listens
+    # Both units: the proxy holds the listening socket after the socket unit stops.
+    systemctl --user stop dsv41-ingress.socket dsv41-ingress.service 2>/dev/null || true
+    stopped "$(unit_state here dsv41-ingress.socket)" && stopped "$(unit_state here dsv41-ingress.service)" \
+        && ! gate_listening
+}
+
+bench_running() {  # 0 while a bench of the bound window holds its bench lock (cmd_bench, fd 6)
+    [[ -e $STATE/.bench.lock ]] || return 1
+    ! ( exec 8>"$STATE/.bench.lock" && flock -n 8 ) 2>/dev/null
+}
+
+ingress_blocked() {  # prints why the gate must stay closed; prints nothing when it may open
+    if [[ -e $INHIBIT ]]; then echo "automatic starts are off for this boot (window.sh night)"; return; fi
+    if [[ -e $EXP ]]; then echo "an experiment is open"; return; fi
+    [[ -s $KG && $(kg_get kit) == "$KIT" ]] || { echo "this kit is not the known-good kit"; return; }
+    [[ $(kg_get argv) == "$(common_argv | sha256sum | cut -d' ' -f1)" ]] \
+        || { echo "the known-good record holds other serving arguments"; return; }
+    bind_window || { echo "no window is open"; return; }
+    [[ $(cat "$STATE/kit" 2>/dev/null) == "$KIT" ]] || { echo "window $LABEL was not started by this kit"; return; }
+    [[ -e $STATE/kept && ! -e $STATE/aborting && ! -e $STATE/restore-incomplete ]] \
+        || { echo "window $LABEL is not kept"; return; }
+    [[ $(window_boot) == this ]] || { echo "window $LABEL was not opened in this boot"; return; }
+    if closing; then echo "a close is running"; return; fi
+    if bench_running; then echo "a bench of window $LABEL is running"; return; fi
+    [[ $(unit_state here dsv41-lil-r0.service) == active ]] || { echo "rank 0 is not active"; return; }
+    candidate_healthy || echo "/health is not ok"
+}
+
+ingress_sync() {  # open the gate when nothing blocks it, else close it; under the window lock, in a subshell
+    (
+        { mkdir -p "$R/windows" && lock_wait 60; } || { log "client gate: window lock busy; unchanged"; exit 1; }
+        why=$(ingress_blocked) || why="the gate rule could not be evaluated"
+        bind_window || true  # for the log line only
+        if [[ -n $why ]]; then
+            ingress_close || { log "ATTENTION: client gate did not close ($why)"; exit 1; }
+            exit 0
+        fi
+        [[ $(unit_state here dsv41-ingress.socket) == active ]] && gate_serves && exit 0
+        ingress_close || { log "ATTENTION: client gate: a stale forward did not stop"; exit 1; }
+        if ! err=$(systemd-run --user --collect --unit dsv41-ingress \
+            --socket-property=ListenStream="127.0.0.1:$INGRESS_PORT" \
+            --socket-property=BindsTo=dsv41-lil-r0.service --socket-property=After=dsv41-lil-r0.service \
+            -p BindsTo=dsv41-lil-r0.service -p After=dsv41-lil-r0.service \
+            /usr/lib/systemd/systemd-socket-proxyd "127.0.0.1:$API_PORT" 2>&1); then
+            log "ATTENTION: client gate did not open: $err"; exit 1
+        fi
+        if ! gate_serves; then
+            if ingress_close; then log "ATTENTION: client gate opened but /health failed through it; closed again"
+            else log "ATTENTION: client gate opened, /health failed through it, and it did NOT close"; fi
+            exit 1
+        fi
+        log "client gate open: 127.0.0.1:$INGRESS_PORT -> $API_PORT (window $LABEL)"
+    )
+}
+
+cmd_ingress() {  # open | close | status
+    local why
+    case ${1:-} in
+        open) ingress_sync || die "client gate not synchronised"
+              [[ $(unit_state here dsv41-ingress.socket) == active ]] || die "client gate stays closed: $(ingress_blocked)" ;;
+        close) ingress_close || die "client gate did not close"
+               log "client gate closed (the watchdog reopens it at its next check of a kept known-good window)" ;;
+        status) why=$(ingress_blocked) || why="the gate rule could not be evaluated"
+                echo "client gate: socket $(unit_state here dsv41-ingress.socket), proxy $(unit_state here dsv41-ingress.service)," \
+                     "listening $(gate_listening && echo yes || echo no), health through it $(gate_serves && echo ok || echo no);" \
+                     "may open: $(if [[ -n $why ]]; then echo "no ($why)"; else echo yes; fi)" ;;
+        *) die "ingress takes open, close or status" ;;
+    esac
+}
+
+cmd_night() {  # planned stop (power-off): no automatic start until the next boot, gate closed, serving stopped
+    tx_lock 600 || die "a recovery or another production change holds the production lock"
+    [[ ! -e $EXP ]] || die "an experiment is open: end or adopt it first (window.sh experiment end|adopt)"
+    touch "$INHIBIT" || die "could not write the boot-scoped start inhibitor $INHIBIT"
+    # Stop, never disable: the timer stays enabled and runs again after the next boot.
+    systemctl --user stop dsv41-watchdog.timer || die "could not stop the watchdog timer"
+    stopped "$(unit_state here dsv41-watchdog.timer)" || die "watchdog timer still active"
+    wait_check_done || die "a watchdog check is still running"
+    # Barrier: a start queued before the inhibitor has published its label once this lock is ours (fences
+    # refuse from now on: automatic ones and hand-started ones alike, until resume or the next boot).
+    mkdir -p "$R/windows"
+    ( lock_wait 600 ) || die "window lock not acquired in 10 min"
+    ingress_close || die "client gate did not close"
+    # A subshell, like every other caller: the restore's window lock (fd 9) must not outlive it, or a close
+    # or dead-man restore waiting for that lock could never finish while night waits for it below.
+    ( cmd_restore night ) || die "the night restore failed"
+    local i busy
+    for i in $(seq 12); do  # bounded: a close or dead-man restore that already fired may still be ending
+        busy=$(night_busy) || busy="the unit state could not be read"
+        [[ -n $busy ]] || break
+        sleep 5
+    done
+    [[ -z $busy ]] || die "$busy; night not confirmed"
+    [[ $(flare_procs here) == none && $(flare_procs peer_probe) == none ]] || die "a flare process still runs on a node"
+    log "night: serving stopped on both nodes, gate closed; no automatic start until the next boot ('window.sh resume' undoes it)"
+}
+
+night_busy() {  # prints what still runs or is queued after the night restore; nothing when all is quiet
+    local u jobs
+    for u in dsv41-lil-serve.service dsv41-lil-window.service dsv41-lil-deadline.service; do
+        present "$u" && { echo "$u is still running or queued"; return; }
+    done
+    if closing; then echo "a close (dsv41-lil-abort-*) is still running"; return; fi
+    jobs=$(systemctl --user list-jobs --no-legend --plain "dsv41-lil-*" "dsv41-ingress*") || return 1
+    [[ -z $jobs ]] || echo "systemd jobs are pending: $(echo "$jobs" | awk '{print $2}' | tr '\n' ' ')"
+}
+
+cmd_resume() {  # undo a night stop without a reboot: remove the inhibitor and start the (still enabled) timer
+    tx_lock 60 || die "a recovery or another production change holds the production lock"
+    rm -f "$INHIBIT" || die "could not remove $INHIBIT"
+    systemctl --user is-enabled --quiet dsv41-watchdog.timer || die "production is not armed; use 'window.sh arm'"
+    systemctl --user start dsv41-watchdog.timer || die "could not start the watchdog timer"
+    log "resume: automatic starts allowed again; the next watchdog check starts serving"
+}
+
+inspect_rank() {  # WHERE RANK CORE: flare inspect of that rank's own core on its node, JSON on stdout (TODO P0-2)
+    "$1" "$BIN" --config "$R/config.toml" inspect "$3" --core-cache "$R/cores" --deployment "$DEPLOYMENT" \
+        --rank "$2" --all --json --publisher-keys "$R/lil-publisher.json" --trust-store "$R/trust.toml"
+}
+
+cmd_inspect() {  # OUTDIR CORE0 CORE1: both ranks' core descriptions, under the window lock, only while nothing serves
+    local out=${1:-} c0=${2:-} c1=${3:-} tmp final f
+    [[ $out == /* && $c0 == "$R/cores/"* && $c1 == "$R/cores/"* ]] || die "inspect takes OUTDIR CORE0 CORE1 (absolute; cores under $R/cores)"
+    mkdir -p "$R/windows" "$out" || die "cannot create $out"
+    lock_wait 60 || die "another controller command holds the window lock"  # no fence or download starts meanwhile
+    [[ ! -s $LABEL_FILE ]] || die "window $(cat "$LABEL_FILE") is open; inspect only while serving is stopped (after experiment begin or night)"
+    ! present dsv41-lil-serve.service || die "a serve is queued or running"
+    [[ $(flare_procs here) == none && $(flare_procs peer_probe) == none ]] \
+        || die "a flare process runs on a node; inspect only while serving is stopped (after experiment begin or night)"
+    final="$out/inspect-$(date -u +%Y%m%dT%H%M%SZ)"
+    [[ ! -e $final ]] || die "$final exists; inspect again in a second"
+    tmp=$(mktemp -d "$out/.inspect.XXXXXX") || die "cannot create a temporary folder in $out"
+    inspect_rank here 0 "$c0" > "$tmp/inspect-rank0.json" || die "rank 0 inspect failed (partial output in $tmp)"
+    inspect_rank peer 1 "$c1" > "$tmp/inspect-rank1.json" || die "rank 1 inspect failed (partial output in $tmp)"
+    for f in "$tmp/inspect-rank0.json" "$tmp/inspect-rank1.json"; do
+        /usr/bin/python3 -c 'import json,sys; json.load(open(sys.argv[1]))' "$f" || die "$f is not JSON"
+    done
+    # One rename publishes both files together; readers take only inspect-<timestamp> folders.
+    mv "$tmp" "$final" || die "could not publish $final"
+    log "inspect: $final/inspect-rank0.json, $final/inspect-rank1.json"
 }
 
 # --- Recovery transaction (TODO P0-1) ---------------------------------------------------------
@@ -1185,6 +1389,7 @@ cmd_experiment_begin() {  # [DURATION]: 10m to 72h, default EXPERIMENT_MAX_S
     grep -qx 'RECOVERY_FORMAT=1' "$kgkit/window.conf" || die "known-good kit $kgkit has no recovery support"
     [[ ! -e $EXP ]] || die "an experiment is already open (window.sh experiment status)"
     [[ $(armed_kit) == "$kgkit" ]] || die "production is not armed with the known-good kit $kgkit"
+    [[ ! -e $INHIBIT ]] || die "starts are off for this boot (window.sh night); 'window.sh resume' first"
     deadline=$(( $(date +%s) + secs ))
     cal=$(date -u -d "@$deadline" '+%Y-%m-%d %H:%M:%S UTC') || die "cannot format the deadline"
     # The recovery is registered and enabled before anything is disarmed, from a clean unit state.
@@ -1204,6 +1409,8 @@ cmd_experiment_begin() {  # [DURATION]: 10m to 72h, default EXPERIMENT_MAX_S
         > "$EXP.tmp" && mv "$EXP.tmp" "$EXP"; } || die "could not write the experiment marker (production unchanged)"
     rm -f "$R/production/recovery-attempts" "$R/production/recovering"
     log "experiment open: recovery of $kgkit armed for $cal and at the next boot"
+    # Under the window lock, so a gate sync that read the rule before the marker existed cannot open after this.
+    ( lock_wait 60 && ingress_close ) || die "the client gate did not close; 'window.sh experiment end' restores production"
     cmd_disarm
     ( cmd_restore experiment-begin ) || die "production not stopped cleanly; 'window.sh experiment end' restores it"
     [[ $(flare_procs here) == none && $(flare_procs peer_probe) == none ]] \
@@ -1242,6 +1449,7 @@ cmd_experiment_adopt() {  # owner go only: the serving candidate becomes the kno
     rm -f "$EXP"
     recovery_disable || die "candidate armed, but the recovery units are still enabled; run 'window.sh recover' from $(kg_get kit)"
     log "experiment adopted: $KIT is the known-good arm; window $LABEL keeps serving"
+    ingress_sync || log "client gate not opened now (the watchdog retries)"
 }
 
 cmd_experiment_status() {
@@ -1375,6 +1583,7 @@ cmd_recover() {  # exit 0: done, or a person must look; non-zero: systemd runs i
     rm -f "$EXP" "$R/production/recovering"
     rc_note "recovered: known-good $KIT serving (window $LABEL); experiment closed"
     recovery_disable || { rc_note "could not confirm the recovery units disabled; retrying"; return 1; }
+    ingress_sync || rc_note "client gate not opened now (the watchdog retries)"
 }
 
 [[ ${BASH_SOURCE[0]} == "$0" ]] || return 0  # sourced by the tests: functions only
@@ -1390,6 +1599,10 @@ case "${1:-}" in
     units) cmd_units ;;
     experiment) shift; cmd_experiment "$@" ;;
     recover) cmd_recover ;;
+    ingress) cmd_ingress "${2:-}" ;;
+    night) cmd_night ;;
+    resume) cmd_resume ;;
+    inspect) shift; cmd_inspect "$@" ;;
     close) cmd_close "${2:-}" "${3:-}" ;;
     keep) cmd_keep ;;
     supervise) cmd_supervise "${2:-}" ;;
@@ -1405,5 +1618,5 @@ case "${1:-}" in
     restore) cmd_restore manual ;;
     abort) log "ABORT: ${2:-unspecified}"; cmd_restore "abort-${2:-unspecified}" "${3:-}" ;;
     render) shift; render "$@" ;;
-    *) echo "usage: window.sh {install|preflight|window|serve [--auto]|arm|disarm|watchdog|units|experiment begin [DURATION]|end|adopt|status|recover|keep|supervise LABEL|fence [SECS]|download|wait-download|start|wait-ready|identity|smoke|bench|stop|restore|abort REASON [LABEL]|render RANK CORE}" >&2; exit 2 ;;
+    *) echo "usage: window.sh {install|preflight|window|serve [--auto]|arm|disarm|watchdog|units|experiment begin [DURATION]|end|adopt|status|recover|close REASON LABEL|ingress open|close|status|night|resume|inspect OUTDIR CORE0 CORE1|keep|supervise LABEL|fence [SECS]|download|wait-download|start|wait-ready|identity|smoke|bench|stop|restore|abort REASON [LABEL]|render RANK CORE}" >&2; exit 2 ;;
 esac

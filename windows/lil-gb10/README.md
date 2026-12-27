@@ -106,7 +106,8 @@ continue on the serving recipe. GLM T is not restored at the end. `window.sh ser
   breach still kills the rank and restores GLM.
 - **Lifetime.** Rank and watchdog units have no lifetime cap (`RANK_MAX_S=infinity`).
 - **A kept window refuses** `serve`, `start` and `download`, so they cannot tear down the serving
-  candidate. To measure again, run `window.sh bench`.
+  candidate. To measure again, open an experiment (`window.sh experiment begin`) and run
+  `window.sh bench` there: a bench refuses while the client gate is open.
 - **The window stays open.** `window.sh restore` stops the candidate at any time, through the same
   safe restore. With production armed (next section), a reboot is handled by the watchdog.
 - **Gate.** `kept` means G1-G3 passed. G4 is complete only when a full bench receipt exists. G5
@@ -121,8 +122,8 @@ first check at once.
 
 - `dsv41-watchdog.timer` runs the check 180 s after the user manager starts. With linger, that is
   boot, with no login. Later checks run 120 s after each one ends.
-- `dsv41-watchdog.service` runs `window.sh watchdog` once. The check is short and never stops
-  anything itself: every close runs in its own `dsv41-lil-abort-watchdog-*` unit, capped at
+- `dsv41-watchdog.service` runs `window.sh watchdog` once. The check is short and stops no serving
+  unit itself (it may open or close the client gate, below): every close runs in its own `dsv41-lil-abort-watchdog-*` unit, capped at
   `CLOSE_MAX_S` (2 h). A close killed at the cap leaves its window marked aborting, so the next
   check closes it again. It decides nothing while a serve or any close (`dsv41-lil-abort-*`, the memory
   watchdog's too) runs, while another command holds the lock, or while the worker is unreachable.
@@ -135,8 +136,9 @@ first check at once.
   - **orphaned restore** (the window is marked aborting, but no close and no lock holder): closed again.
   - **window from an earlier boot** (the fence records the boot id; an older kit's window is dated by
     its `fenced` marker): closed.
-  - **kept window of this boot:** if its supervisor is gone, it is restarted. The watchdog never judges
-    a kept window's health; the supervisor's thresholds do (two rank checks, eight `/health` checks).
+  - **kept window of this boot:** if its supervisor is gone, it is restarted. The watchdog never closes
+    a kept window for its health; the supervisor's thresholds do (two rank checks, eight `/health`
+    checks). It does read `/health` to decide whether the client gate may be open.
   - **automatic window of this boot whose serve unit is gone:** closed.
   - **window opened by hand in this boot:** left alone.
   - **no open window:** a preflight of both nodes. It checks the pinned binary and publisher
@@ -177,7 +179,7 @@ or none, so an experiment refuses to begin. Every experiment runs inside a recov
 returns to that arm.
 
 Two locks. The production lock (`production/.lock`) serialises `experiment begin`, `experiment
-adopt`, `recover`, `arm` and `disarm`, and each one re-checks its state once it holds it. The window
+adopt`, `recover`, `arm`, `disarm`, `night` and `resume`, and each one re-checks its state once it holds it. The window
 lock (`windows/.lock`) serialises every window change (fence, start, keep, restore). A production
 change takes the window lock only briefly and after its own, never the other way round. Every window
 records the kit that fenced it (`kit` in the window folder). Only that kit starts its ranks or
@@ -249,6 +251,84 @@ continues it with `serve`, and nobody continues an automatic start by hand.
    `/health` ok, the recorded executable on both ranks, and production armed with that kit. Only then
    does it close the experiment and disable the recovery units. A cleanup that fails is retried, and
    the next run, finding no experiment, finishes it.
+
+## Client gate, night stop and core inspection (TODO P0-4, P0-2)
+
+**Client gate.** Clients never talk to port `API_PORT` (8002). They use `INGRESS_PORT` (8012, loopback
+only), a forward to 8002 that `window.sh` opens with `systemd-run` as the transient units
+`dsv41-ingress.socket` and `dsv41-ingress.service` (`systemd-socket-proxyd`). Benchmarks and the
+smoke test use 8002 directly. The Mac client tunnel forwards its local port to spark1 port 8012.
+
+- **When it opens.** All of these must hold:
+  - no night inhibitor and no experiment;
+  - this kit is the known-good kit, with the recorded serving arguments;
+  - the open window is this kit's, kept, from this boot, not closing, and not being benchmarked;
+  - rank 0 is active and `/health` is ok.
+
+  The gate is confirmed open only when `/health` answers through 8012. `serve --auto`,
+  `experiment adopt`, a finished recovery and every watchdog check of a kept window bring the gate in
+  line with that rule.
+- **Bound to rank 0.** Both units are bound (`BindsTo`) to `dsv41-lil-r0.service`. Whatever stops
+  that rank stops the gate with it: a restore, an abort, the memory watchdog, or an older controller
+  version that knows nothing about the gate. The gate cannot be opened while that unit is absent.
+  This was verified on systemd 255.
+- **When it closes.** Every fence, automatic ones included, confirms the gate is closed before
+  anything starts. The gate also closes on every restore (before the candidate stops),
+  `experiment begin` (under the window lock) and `night`. A close stops both units, because the proxy
+  keeps the listening socket after the socket unit stops. Then it confirms that nothing listens on 8012.
+- **After a reboot.** Transient units vanish at a reboot, so after every boot the gate stays closed
+  until production serves again.
+- **Benchmarks.** `window.sh bench` first checks, under the window lock, that the gate is closed, and
+  refuses if it is open, so asking for a bench never disconnects a client. It then takes the window's
+  bench lock, which the benchmark process inherits: every gate sync stays closed while it runs, even if
+  the controller shell dies, and a second bench of the same window is refused. It fails if the gate
+  is open afterwards or the window changed. Benchmark inside an experiment.
+- **By hand.** `window.sh ingress status|open|close` shows the gate, or opens and closes it. `open`
+  still follows the rule above, and the watchdog reopens a gate that was closed by hand.
+- **Mixed kit versions.** A kit older than this one has no gate code. While such a kit is the
+  known-good arm, the gate stays closed (fail closed). When such a kit runs an experiment against
+  this one, the rank-0 binding closes the gate as production stops.
+- **Recovery that runs out of attempts.** This needs a person (P0-1). If the watchdog later starts
+  production while the experiment marker remains, the gate stays closed. `window.sh experiment end`
+  from the known-good kit closes the experiment, and the gate opens.
+
+**Night stop.** `window.sh night`, run from the known-good kit (Mac: `bin/night.sh`):
+
+1. It refuses while an experiment is open.
+2. It writes the boot-scoped inhibitor `/run/user/<uid>/dsv41-no-auto-start`. Every fence (automatic
+   or by hand), the watchdog, `arm` and `experiment begin` refuse while it exists.
+3. It stops the watchdog timer for this boot. It never disables it, so the timer runs again after the
+   next boot.
+4. It waits for a running check, then takes the window lock as a barrier against a start that was
+   already queued.
+5. It closes the gate and restores (stops serving). Then it confirms that no serve, window or close
+   unit and no flare process is left on either node. It waits up to a minute for a close or dead-man
+  restore that already fired, and for pending systemd jobs of the serving and gate units.
+
+The inhibitor is on tmpfs, so a power-off clears it. Without a reboot, `window.sh resume` removes it
+and starts the timer again.
+
+**Core inspection.** `window.sh inspect OUTDIR CORE0 CORE1` runs `flare inspect --all --json` for each
+rank's own core on its node.
+
+- It holds the window lock throughout, and refuses while a window is open, a serve is queued, or any
+  flare process runs, because inspect opens the core cache.
+- It writes both files into a temporary folder, checks that both are JSON, and publishes them with
+  one rename as a new `OUTDIR/inspect-<UTC time>/` folder. A folder of that name holds a complete pair;
+  nothing is ever overwritten.
+
+`tools/graph_report.py RANK0.json RANK1.json` (rank 0 first) then works in two steps:
+
+1. It checks that both files come from one signed TP2 core (same envelope digest, model, selected
+   deployment and cluster, as Flare's rank-zero check requires). Then it validates each catalog
+   against the per-graph rules of Flare v0.7.11 that the JSON carries. In Flare, an invalid graph
+   fails the whole load.
+2. It replays graph selection for each MTP draft limit (7, 5, 3) at concurrency 8 and 16. It prints
+   pass or fail, the deepest retained packed graph per batch, and the core facts later arms depend on.
+
+A PASS is a shape-level necessary condition, not a load guarantee. Some rules cannot be checked from
+the inspect JSON: raw packed capacities, the completion-token capacity, output bindings and confidence
+widths. Diffusion and audio graphs are not modelled. The report and its JSON list these limits.
 
 ## Memory watchdog (TODO P1-13)
 

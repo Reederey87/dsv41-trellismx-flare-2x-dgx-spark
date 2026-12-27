@@ -116,12 +116,17 @@ lowest available memory in the startup log and under load before you rely on it.
 - Pinned inputs: the package revision is pinned; the engine release, the publisher profile and the
   tokenizer are checked by hash, and the publisher key by fingerprint.
 - One command to download, start, check identity, run a smoke test and keep serving.
+- A client gate: clients reach the model only through a loopback forward that opens for the known-good
+  setup alone, so a candidate under test never serves real requests and benchmarks stay clean.
+- A planned night stop that keeps the boot-time start enabled, and a report that replays the engine's
+  graph selection for each speculative depth before any depth experiment.
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `windows/lil-gb10/` | The recipe: controller, settings, memory watchdog, smoke test, speed matrix. Its README is the runbook. |
+| `tools/` | Offline helpers: `graph_report.py` (graph selection per speculative depth). |
 | `tests/` | Unit tests for the controller and its helpers. |
 
 ## Running the tests

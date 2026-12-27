@@ -40,6 +40,8 @@ peer() {
 }
 peer_probe() { call peer_probe "$@"; [[ $1 != pgrep ]] || return 1; }
 date() { if [[ $* == *-d* ]]; then echo "2026-12-27 10:00:00 UTC"; else command date "$@"; fi; }
+INHIBIT=$R/state/inhibit
+ss() { cat "$R/state/listening" 2>/dev/null || true; }  # the client gate port: listening while the file has a line
 CFG=$(config_text | command sha256sum | cut -d' ' -f1)  # the config install writes
 """
 
@@ -68,7 +70,7 @@ node_facts() {
 }
 peer_fn() { node_facts; }
 cp() { if [[ $1 == /proc/* ]]; then echo boot-1 > "$2"; else command cp "$@"; fi; }
-systemctl() { call systemctl "$@"; }
+systemctl() { call systemctl "$@"; [[ $* != *show* ]] || echo inactive; }
 fence_glm() { call fence_glm; }
 armed_kit() { cat "$R/state/armed" 2>/dev/null; }
 """
@@ -403,10 +405,31 @@ def test_recover_fails_closed_on_an_unreadable_start_record(tmp_path):
 
 
 def test_recover_accepts_a_known_good_start_after_a_reboot_without_tearing_it_down(tmp_path):
-    recover(tmp_path, 'make_window "$KIT" auto\n', expect=0)
+    recover(tmp_path, 'make_window "$KIT" auto; ingress_sync() { call ingress_sync; }\n', expect=0)
     log = calls(tmp_path)
     assert not any(c.startswith(("restore", "local_fn", "arm", "systemd-run")) for c in log)
     assert not exists(tmp_path, "production/experiment")
+    assert log[-1] == "ingress_sync"  # the closed experiment brings the client gate in line last
+
+
+def test_recover_after_a_reboot_opens_the_client_gate_for_the_kept_known_good_start(tmp_path):
+    gate = r"""
+eval "base_$(declare -f systemctl)"
+systemctl() {
+    case "$*" in
+        *show\ dsv41-lil-r0.service*) echo active ;;
+        *show\ dsv41-ingress.socket*) call systemctl "$@"; if [[ -e $R/state/gate ]]; then echo active; else echo inactive; fi ;;
+        *) base_systemctl "$@" ;;
+    esac
+}
+systemd-run() { call systemd-run "$@"; [[ $* != *dsv41-ingress* ]] || { touch "$R/state/gate"; echo l > "$R/state/listening"; }; }
+curl() { [[ $* == *:8012/health* && -e $R/state/gate ]] && echo '{"status":"ok"}'; }
+make_window "$KIT" auto
+"""
+    recover(tmp_path, gate, expect=0)
+    runs = [c for c in calls(tmp_path) if c.startswith("systemd-run")]
+    assert len(runs) == 1 and "--unit dsv41-ingress" in runs[0]
+    assert exists(tmp_path, "state/gate") and not exists(tmp_path, "production/experiment")
 
 
 def test_recover_repairs_a_lost_arm_without_touching_what_serves(tmp_path):
@@ -740,3 +763,245 @@ def test_a_failed_candidate_starts_recovery_at_once(tmp_path, reason, open_, sta
                                                               f"experiment_failed {reason}")
     assert r.returncode == 0
     assert ("systemctl --user start --no-block dsv41-recovery.service" in calls(tmp_path)) is starts
+
+
+# --- P0-4: the client gate, night stop and resume; P0-2: inspect ----------------------------------
+
+GATE = known_good() + r"""
+S=$R/windows/lil-20261227T100000Z
+mkdir -p "$S"; echo lil-20261227T100000Z > "$LABEL_FILE"; echo "$KIT" > "$S/kit"; touch "$S/kept"
+window_boot() { echo "${BOOT:-this}"; }
+closing() { return 1; }
+candidate_healthy() { [[ -z ${UNHEALTHY:-} ]]; }
+systemctl() {  # the gate units are active while state/gate exists
+    call systemctl "$@"
+    case "$*" in
+        *stop\ dsv41-ingress.socket*) [[ -n ${STUCK:-} ]] || rm -f "$R/state/gate" "$R/state/listening" ;;
+        *show\ dsv41-ingress.socket*|*show\ dsv41-ingress.service*) if [[ -e $R/state/gate ]]; then echo active; else echo inactive; fi ;;
+        *show\ dsv41-lil-r0.service*) echo "${R0:-active}" ;;
+        *show*) echo inactive ;;
+        *list-jobs*) [[ -z ${JOBS:-} ]] || echo "$JOBS" ;;
+    esac
+}
+systemd-run() { call systemd-run "$@"; [[ $* != *dsv41-ingress* ]] || { touch "$R/state/gate"; echo l > "$R/state/listening"; }; }
+curl() { [[ $* == *:8012/health* && -e $R/state/gate && -z ${GATE_BROKEN:-} ]] && echo '{"status":"ok"}'; }
+flock() { call flock "$@"; [[ -z ${BENCH_HELD:-} || ( $* != "-n 6" && $* != "-n 8" ) ]]; }  # the bench lock is held
+"""
+
+
+@pytest.mark.parametrize(("setup", "message"), [
+    ('touch "$INHIBIT"; ', "automatic starts are off"),
+    ('touch "$EXP"; ', "an experiment is open"),
+    ('sed -i.b "s|^kit=.*|kit=/elsewhere|" "$KG"; ', "not the known-good kit"),
+    ('sed -i.b "s|^argv=.*|argv=0|" "$KG"; ', "other serving arguments"),
+    ('rm "$LABEL_FILE"; ', "no window is open"),
+    ('echo /other > "$S/kit"; ', "not started by this kit"),
+    ('rm "$S/kept"; ', "is not kept"),
+    ('touch "$S/aborting"; ', "is not kept"),
+    ('BOOT=earlier; ', "not opened in this boot"),
+    ('UNHEALTHY=1; ', "/health is not ok"),
+    ('R0=inactive; ', "rank 0 is not active"),
+    ('touch "$S/.bench.lock"; BENCH_HELD=1; ', "a bench of window"),
+])
+def test_gate_stays_closed_and_closes_when_anything_blocks_it(tmp_path, setup, message):
+    r = bash(tmp_path, GATE + 'touch "$R/state/gate"; echo l > "$R/state/listening"; ' + setup
+             + 'ingress_blocked; ingress_sync')
+    assert r.returncode == 0, r.stderr
+    assert message in r.stdout
+    assert not exists(tmp_path, "state/gate") and not exists(tmp_path, "state/listening")
+    assert not any("dsv41-ingress" in c for c in calls(tmp_path) if c.startswith("systemd-run"))
+
+
+def test_gate_opens_once_for_the_kept_healthy_known_good_arm(tmp_path):
+    r = bash(tmp_path, GATE + 'ingress_blocked; ingress_sync; ingress_sync')
+    assert r.returncode == 0, r.stderr
+    assert r.stdout == ""
+    runs = [c for c in calls(tmp_path) if c.startswith("systemd-run")]
+    assert len(runs) == 1  # the second sync sees it open and listening
+    assert "--socket-property=ListenStream=127.0.0.1:8012" in runs[0]
+    assert "--socket-property=BindsTo=dsv41-lil-r0.service" in runs[0] and "-p BindsTo=dsv41-lil-r0.service" in runs[0]
+    assert runs[0].endswith("/usr/lib/systemd/systemd-socket-proxyd 127.0.0.1:8002")
+
+
+def test_a_gate_that_opens_but_does_not_serve_is_closed_again(tmp_path):
+    r = bash(tmp_path, GATE + 'GATE_BROKEN=1; ingress_sync')
+    assert r.returncode == 1 and "health failed through it" in r.stderr
+    assert not exists(tmp_path, "state/gate")
+
+
+def test_a_released_bench_lock_does_not_block_the_gate(tmp_path):
+    r = bash(tmp_path, GATE + 'touch "$S/.bench.lock"; ingress_blocked')
+    assert r.returncode == 0 and r.stdout == ""
+
+
+def test_a_gate_that_neither_serves_nor_closes_says_so(tmp_path):
+    r = bash(tmp_path, GATE + 'GATE_BROKEN=1; STUCK=1; ingress_sync')
+    assert r.returncode == 1 and "did NOT close" in r.stderr and "closed again" not in r.stderr
+
+
+def test_gate_status_names_the_reason_once(tmp_path):
+    r = bash(tmp_path, GATE + 'touch "$EXP"; cmd_ingress status')
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.rstrip().endswith("may open: no (an experiment is open)")
+    r = bash(tmp_path, GATE + 'rm "$EXP"; cmd_ingress status')
+    assert r.stdout.rstrip().endswith("may open: yes")
+
+
+def test_gate_close_fails_while_the_port_still_listens(tmp_path):
+    r = bash(tmp_path, GATE + 'touch "$R/state/gate"; echo l > "$R/state/listening"; STUCK=1; ingress_close', )
+    assert r.returncode != 0
+    r = bash(tmp_path, GATE + 'echo l > "$R/state/listening"; STUCK=1; cmd_ingress close')
+    assert r.returncode == 1 and "did not close" in r.stderr
+    assert "systemctl --user stop dsv41-ingress.socket dsv41-ingress.service" in calls(tmp_path)
+
+
+def test_a_hand_started_fence_closes_the_gate_first_and_refuses_when_it_cannot(tmp_path):
+    body = FACTS + 'rm -f "$KG"; '
+    r = bash(tmp_path, body + 'cmd_fence')
+    assert r.returncode == 0, r.stderr
+    log = calls(tmp_path)
+    assert log.index("systemctl --user stop dsv41-ingress.socket dsv41-ingress.service") < log.index("fence_glm")
+    (tmp_path / "windows" / "current").unlink()
+    (tmp_path / "calls").unlink()
+    r = bash(tmp_path, body + 'ss() { echo LISTEN; }; cmd_fence')
+    assert r.returncode == 3 and "client gate did not close" in r.stderr
+    assert not any(c.startswith(("systemd-run", "fence_glm")) for c in calls(tmp_path))
+
+
+def test_an_automatic_fence_refuses_after_a_night_stop(tmp_path):
+    r = bash(tmp_path, FACTS + 'echo "$KIT" > "$R/state/armed"; touch "$INHIBIT"; DSV41_AUTO=1; cmd_fence')
+    assert r.returncode == 3 and "starts are off for this boot" in r.stderr
+    r = bash(tmp_path, FACTS + 'rm -f "$KG"; touch "$INHIBIT"; cmd_fence')  # a hand-started fence too
+    assert r.returncode == 3 and "starts are off for this boot" in r.stderr
+
+
+def test_an_automatic_fence_also_requires_a_closed_gate(tmp_path):
+    r = bash(tmp_path, FACTS + 'echo "$KIT" > "$R/state/armed"; DSV41_AUTO=1; ss() { echo LISTEN; }; cmd_fence')
+    assert r.returncode == 3 and "client gate did not close" in r.stderr
+
+
+@pytest.mark.parametrize("cmd", ["cmd_experiment_begin", "cmd_arm"])
+def test_arm_and_experiment_begin_refuse_after_a_night_stop(tmp_path, cmd):
+    r = bash(tmp_path, SYSTEMCTL + known_good() + ARMED + f'KIT=$R/kit/known; touch "$INHIBIT"; {cmd}')
+    assert r.returncode == 1 and "resume' first" in r.stderr
+
+
+def test_restore_closes_the_gate_before_stopping_the_candidate(tmp_path):
+    r = bash(tmp_path, GATE + 'touch "$R/state/gate"; echo l > "$R/state/listening"; bind_window; '
+                              'stop_candidate() { call stop_candidate; return 1; }; experiment_failed() { :; }; '
+                              'release_cache() { :; }; restore_locked test')
+    assert r.returncode == 1  # the stub candidate never stops; the gate is closed regardless
+    log = calls(tmp_path)
+    assert log.index("systemctl --user stop dsv41-ingress.socket dsv41-ingress.service") < log.index("stop_candidate")
+
+
+def test_bench_refuses_with_the_gate_open_before_taking_the_bench_lock(tmp_path):
+    r = bash(tmp_path, GATE + 'echo l > "$R/state/listening"; cmd_bench')
+    assert r.returncode == 1 and "client gate is open" in r.stderr
+    assert not exists(tmp_path, "windows/lil-20261227T100000Z/.bench.lock")
+    assert "flock -n 6" not in calls(tmp_path)
+
+
+BENCH = 'KIT=$R/fakekit; mkdir -p "$KIT"; /usr/bin/python3() { call bench; if [[ -n ${OPEN_DURING:-} ]]; then echo l > $R/state/listening; fi; }; '
+
+
+def test_bench_holds_the_bench_lock_and_fails_when_the_gate_opened_meanwhile(tmp_path):
+    r = bash(tmp_path, GATE + BENCH + 'cmd_bench')
+    assert r.returncode == 0, r.stderr
+    log = calls(tmp_path)
+    assert log.index("flock -n 6") < log.index("bench")  # taken before bench.py starts (and inherited by it)
+    r = bash(tmp_path, GATE + BENCH + 'cmd_bench', OPEN_DURING="1")
+    assert r.returncode == 1 and "may hold client requests" in r.stderr
+
+
+def test_a_second_bench_of_the_window_is_refused(tmp_path):
+    r = bash(tmp_path, GATE + BENCH + 'cmd_bench', BENCH_HELD="1")
+    assert r.returncode == 1 and "another bench" in r.stderr
+    assert "bench" not in calls(tmp_path)
+
+
+def test_experiment_begin_closes_the_gate_before_disarming(tmp_path):
+    r = bash(tmp_path, SYSTEMCTL + known_good() + ARMED + "cmd_experiment_begin 2h")
+    assert r.returncode == 0, r.stderr
+    log = calls(tmp_path)
+    close = log.index("systemctl --user stop dsv41-ingress.socket dsv41-ingress.service")
+    assert close < log.index("systemctl --user disable --now dsv41-watchdog.timer")
+
+
+def test_the_watchdog_starts_nothing_after_a_night_stop(tmp_path):
+    r = bash(tmp_path, FACTS + 'touch "$INHIBIT"; wd_note() { echo "$*"; }; cmd_watchdog')
+    assert r.returncode == 0 and "automatic starts are off" in r.stdout
+    assert not any(c.startswith(("systemd-run", "peer")) for c in calls(tmp_path))
+
+
+NIGHT = GATE + r"""
+wait_check_done() { :; }
+flare_procs() { echo "${PROCS:-none}"; }
+cmd_restore() { call restore "$@"; }
+present() { [[ -n ${PRESENT:-} ]]; }
+"""
+
+
+@pytest.mark.parametrize(("env", "message"), [({"PROCS": "running"}, "flare process still runs"),
+                                             ({"PRESENT": "1"}, "still running or queued; night not confirmed"),
+                                             ({"JOBS": "12 dsv41-lil-deadline.service start waiting"},
+                                              "jobs are pending: dsv41-lil-deadline.service")])
+def test_night_is_not_confirmed_while_anything_still_runs(tmp_path, env, message):
+    r = bash(tmp_path, NIGHT + 'cmd_night', **env)
+    assert r.returncode == 1 and message in r.stderr
+
+
+def test_night_waits_without_holding_the_window_lock(tmp_path):
+    r = bash(tmp_path, NIGHT + 'cmd_restore() { call restore "$@"; lock_wait 1; }; '
+                               'night_busy() { if [[ -e /dev/fd/9 ]]; then call fd9-held; fi; }; cmd_night')
+    assert r.returncode == 0, r.stderr
+    assert "restore night" in calls(tmp_path) and "fd9-held" not in calls(tmp_path)
+
+
+def test_night_refuses_during_an_experiment(tmp_path):
+    r = bash(tmp_path, NIGHT + 'touch "$EXP"; cmd_night')
+    assert r.returncode == 1 and "an experiment is open" in r.stderr
+    assert not exists(tmp_path, "state/inhibit")
+
+
+def test_night_inhibits_stops_the_timer_without_disabling_closes_the_gate_and_stops_serving(tmp_path):
+    r = bash(tmp_path, NIGHT + 'touch "$R/state/gate"; echo l > "$R/state/listening"; cmd_night')
+    assert r.returncode == 0, r.stderr
+    assert "systemctl --user stop dsv41-watchdog.timer" in calls(tmp_path)
+    log = calls(tmp_path)
+    assert exists(tmp_path, "state/inhibit")
+    assert "systemctl --user stop dsv41-watchdog.timer" in log
+    assert not any("disable" in c for c in log)
+    assert log.index("systemctl --user stop dsv41-ingress.socket dsv41-ingress.service") < log.index("restore night")
+    assert not exists(tmp_path, "state/listening")
+
+
+def test_resume_lifts_the_inhibitor_and_starts_the_enabled_timer(tmp_path):
+    body = NIGHT + 'touch "$INHIBIT"; '
+    r = bash(tmp_path, body + 'cmd_resume')
+    assert r.returncode == 0, r.stderr
+    assert not exists(tmp_path, "state/inhibit")
+    assert "systemctl --user start dsv41-watchdog.timer" in calls(tmp_path)
+
+
+def test_inspect_refuses_while_serving_and_writes_one_json_per_rank(tmp_path):
+    cores = '"$R/cores/a/model.safetensors" "$R/cores/b/model.safetensors"'
+    r = bash(tmp_path, f'present() {{ return 1; }}; flare_procs() {{ echo running; }}; cmd_inspect "$R/out" {cores}')
+    assert r.returncode == 1 and "only while serving is stopped" in r.stderr
+    r = bash(tmp_path, f'present() {{ return 1; }}; echo lil-x > "$LABEL_FILE"; cmd_inspect "$R/out" {cores}')
+    assert r.returncode == 1 and "is open" in r.stderr
+    (tmp_path / "windows" / "current").unlink()
+    ok = ('present() { return 1; }; flare_procs() { echo none; }; peer() { call peer "$@"; echo "{}"; }; '
+          'BIN=fakeflare; fakeflare() { call flare "$@"; echo "{}"; }; ')
+    r = bash(tmp_path, ok + f'/usr/bin/python3() {{ return 1; }}; cmd_inspect "$R/out" {cores}')
+    assert r.returncode == 1 and "is not JSON" in r.stderr
+    assert not list((tmp_path / "out").glob("inspect-*"))  # nothing published
+    r = bash(tmp_path, ok + f'/usr/bin/python3() {{ :; }}; cmd_inspect "$R/out" {cores}')
+    assert r.returncode == 0, r.stderr
+    log = calls(tmp_path)
+    head = next(c for c in log if c.startswith("flare "))
+    worker = next(c for c in log if c.startswith("peer fakeflare"))
+    assert "--rank 0" in head and "/cores/a/" in head and "--rank 1" in worker and "/cores/b/" in worker
+    assert "--config" in head and "--all --json" in head
+    (pub,) = (tmp_path / "out").glob("inspect-2*")  # one folder, published by one rename
+    assert (pub / "inspect-rank0.json").exists() and (pub / "inspect-rank1.json").exists()
