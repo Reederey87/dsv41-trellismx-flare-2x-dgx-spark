@@ -156,11 +156,77 @@ first check at once.
 - **Stopping production on purpose:** `window.sh disarm`, then `window.sh restore`. Disarm waits for
   a running check, then takes the lock once. So an automatic start has either published its window
   (restore then stops it) or will refuse at its fence. `window.sh arm` turns production back on.
-- **Before any manual window** (a bench, a treatment): `window.sh disarm` first; after it,
-  `window.sh arm` from the kit that should serve.
+- **Before any experiment** (a bench, a treatment): use `window.sh experiment begin` (next section),
+  never a bare disarm. It keeps a way back to the known-good arm armed for the whole experiment.
 - **Upgrading the kit:** stage the new kit and run its `window.sh arm`. That re-pins the units and
   waits for a running check of the old kit. Then run `window.sh restore`; the watchdog starts the new
   kit at its next check, within about two minutes.
+
+- **Every start checks the node facts.** The fence of every start (`serve`, `window`, `fence`, and
+  `serve --auto`) runs the same both-node check as the watchdog, `vm.min_free_kbytes` included, and
+  refuses before it opens a window.
+
+## Experiments and recovery (TODO P0-1)
+
+`window.sh arm` also records the **known-good launch manifest** in `production/known-good`: the
+staged kit, the sha256 of its `window.conf`, of the rendered common argv, of the executable and of
+`config.toml` (equal on both nodes), plus the publisher, revision and deployment. Every experiment
+runs inside a recovery transaction that returns to that arm.
+
+- `window.sh experiment begin [HOURS]` (default 6 h, at most 72): needs production armed and the
+  record. **First** it installs and enables two units pinned to the known-good kit, so they survive a
+  reboot:
+  - `dsv41-recovery.timer`: a calendar deadline (`Persistent=true`, so a deadline that passes while
+    the host is off fires at boot), and a retry `RECOVER_RETRY_S` after each failed recovery;
+  - `dsv41-recovery.service`: runs that kit's `window.sh recover`. It is enabled for
+    `default.target`, so a reboot mid-experiment runs it at boot. A startup timer cannot do this:
+    enabled mid-boot, it would fire at once.
+
+  **Then** it writes `production/experiment`, disarms production and stops serving (the safe
+  restore), and checks that no flare process is left on either node. Start the candidate with its
+  own staged kit's `serve`; `keep`, bench and soak do not touch the recovery.
+- **A failed candidate recovers at once.** During an experiment, every failure-driven close starts
+  the recovery: a failed step, a memory breach, the supervisor, the dead-man deadline, a watchdog close.
+  A manual `window.sh restore` does not, so the candidate can be tried again.
+- `window.sh experiment end` runs the recovery now. `window.sh experiment status` shows the
+  marker, the units and the last recovery lines.
+- `window.sh experiment adopt` (owner go only) needs the candidate window kept and healthy. It arms
+  the candidate kit, which records it as the new known-good arm, and disables the recovery.
+- `window.sh arm` refuses while an experiment is open; use `experiment end` or `experiment adopt`.
+
+`window.sh recover` runs only from the known-good kit, only while an experiment is open, and always
+exits 0 so that its timer retries a failure. It logs to `windows/recovery.log` and the journal.
+
+1. While the worker does not answer, it waits; recovery time counts from when both hosts answer.
+2. It stops any candidate `serve` or `window` unit, then runs the safe restore (bounded retries of an
+   incomplete one), and confirms no window and no flare process is left on either node.
+3. It re-runs the known-good kit's install on both nodes (config, executable, publisher). It then
+   checks `config.toml` and the rendered argv against the record.
+4. It re-arms the known-good kit. The watchdog's first check starts `serve --auto` within its budget;
+   if nothing serves, recovery launches it itself, at most `RECOVER_ATTEMPTS` (3) times per experiment.
+   Once this boot's re-arm is done, a retry never stops that start again.
+5. It waits up to `RECOVER_SERVE_S` for the start to reach `keep`, then checks that the smoke passed
+   for this start, that `/health` is ok and that both ranks run the recorded executable. Only then
+   does it disable the recovery units and remove the experiment marker.
+
+## Memory watchdog (TODO P1-13)
+
+Each node's watchdog samples every 0.5 s and writes one line per second, plus every line that
+trips or warns. It reads MemAvailable, less any driver memory booked as reclaimable kernel memory
+(KReclaimable above SReclaimable; equal on our nodes, so in practice MemAvailable). The earlier
+trips are unchanged: one sample under 5 GiB, two in a row under 7 GiB, swap growth over 4 GiB, and
+lost worker telemetry.
+
+- **Fall rate.** It trips when memory is projected to cross `RATE_FLOOR_GIB` (5) within
+  `RATE_HORIZON_S` (2 s) on two consecutive samples. It counts only after `wait-ready` has seen the
+  API and `/health` and created `rate-armed` on both nodes, so the startup ramp (about 100 GiB in
+  two minutes) cannot trip it. `RATE_MODE=shadow` only logs `would_fire`; switch it to `enforce`
+  after 24 h of production with the would-have-fired lines reviewed. In the recorded traces, memory
+  never falls faster than 0.19 GiB/s after ready. At 8.5 GiB the rule needs about 1.75 GiB/s.
+- **Pressure.** PSI `memory full avg10` is logged with every line, and from 10% the line carries
+  `warn`. It never kills.
+- A process blocked in a GB10 device allocation may not die even on SIGKILL, so the watchdog is a
+  backstop. The real guard is admission: never start a load that does not fit.
 
 ## Pre-registered gate (written before the first window)
 

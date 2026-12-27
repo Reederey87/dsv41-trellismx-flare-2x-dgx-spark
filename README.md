@@ -105,8 +105,11 @@ lowest available memory in the startup log and under load before you rely on it.
 
 ### What the kit adds around the engine
 
-- A memory watchdog on each node that samples memory every second and stops the model when it runs
-  low, to reduce the risk of a hard reset (running out of memory can hard-reset a GB10).
+- A memory watchdog on each node that samples memory twice a second and stops the model when it
+  runs low or falls fast, to reduce the risk of a hard reset (running out of memory can hard-reset
+  a GB10).
+- A recovery transaction around every experiment: a deadline that survives a reboot brings the
+  known-good setup back, and a failed candidate brings it back at once.
 - A health supervisor that stops both halves cleanly when one of them fails.
 - Start at boot and recovery after a failure, within a budget, through a watchdog timer (see
   `windows/lil-gb10/README.md`). To stop it for good: `window.sh disarm`, then `window.sh restore`.
