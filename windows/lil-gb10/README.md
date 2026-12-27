@@ -211,9 +211,10 @@ continues it with `serve`, and nobody continues an automatic start by hand.
 - `window.sh experiment adopt` (owner go only) must run from the kit that started the kept window,
   with no recovery running and every keep check passing. It records the adoption with a fresh token
   first. It then verifies the candidate's install on both nodes (no reinstall while it serves) and
-  arms the candidate kit, keeping the old record. At the commit it re-checks the window under the
-  window lock and publishes the new record, which carries the token. Only then does it disable the
-  recovery. A recovery run after a crash finishes an adoption whose token is in the record (re-enabling
+  writes the candidate's watchdog units, keeping the old record. The commit runs under the window
+  lock: it re-checks the window, enables the candidate's watchdog and publishes the new record, which
+  carries the token. If any of that fails, it disarms the candidate's watchdog again. Only after the
+  commit does it disable the recovery. A recovery run after a crash finishes an adoption whose token is in the record (re-enabling
   its watchdog if needed), and rolls back any other one, same kit included, to the old record.
 - `window.sh arm` refuses while an experiment is open; use `experiment end` or `experiment adopt`.
 
@@ -221,14 +222,15 @@ continues it with `serve`, and nobody continues an automatic start by hand.
 0 when it is done, or when a person must look. A non-zero exit makes systemd run it again after
 `RECOVER_RETRY_S`. It logs to `windows/recovery.log` and the journal. Each run is idempotent:
 
-1. While the worker does not answer, it logs ATTENTION and retries. Recovery time counts from when
+1. A production watchdog of another kit (an adoption that did not commit) is disarmed first, and a
+   running check is waited for. While the worker does not answer, it logs ATTENTION and retries. Recovery time counts from when
    both hosts answer.
 2. It marks the recovery (`production/recovering`), then takes the window lock once, so a fence
    that started before the marker has published its window. Any open window that is not an
    automatic start of the known-good kit in this boot is stopped through the safe restore, with
    bounded retries of an incomplete one; once those are spent it stops for a person. A known-good
    start that the watchdog launched in this boot is left alone.
-3. When nothing serves, it re-runs the known-good kit's install on both nodes, in a fresh bash, so
+3. When no window is open (and no serve unit is still running, else it retries), it re-runs the known-good kit's install on both nodes, in a fresh bash, so
    `set -e` holds. That restores the config, executable and publisher profile. It then checks
    `config.toml` and the rendered argv against the record.
 4. If production is not armed (enabled and running) with the known-good kit, it re-arms it. That

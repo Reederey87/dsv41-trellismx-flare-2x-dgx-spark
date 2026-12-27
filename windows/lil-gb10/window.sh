@@ -883,17 +883,20 @@ cmd_arm() {  # production: the watchdog timer, pinned to this staged kit, enable
     # Outside an experiment the old record is retired first, so experiments refuse until this arm is
     # confirmed. Inside one (recovery, adoption) it stays: it is what the recovery restores.
     [[ -n ${DSV41_RECOVERING:-}${DSV41_ADOPT:-} ]] || rm -f "$KG" || die "could not retire the previous known-good record"
-    systemctl --user enable --now dsv41-watchdog.timer || die "could not enable the watchdog timer"
-    systemctl --user is-enabled --quiet dsv41-watchdog.timer || die "watchdog timer is not enabled"
-    [[ $(unit_state here dsv41-watchdog.timer) == active ]] || die "watchdog timer is not active"
-    if [[ -n ${DSV41_RECOVERING:-} ]]; then log "production re-armed with the known-good kit $KIT"; return 0; fi
-    if [[ -n ${DSV41_ADOPT:-} ]]; then  # the commit: the candidate window re-checked under the window lock
+    if [[ -n ${DSV41_ADOPT:-} ]]; then  # the commit, under the window lock: re-check, enable, publish
         lock_wait 60 || die "window lock busy; adoption not committed (the recovery deadline still restores $(kg_get kit))"
         why=$(adopt_blocked "$ADOPT_LABEL")
         [[ -z $why ]] || die "adoption not committed: $why (the recovery deadline still restores $(kg_get kit))"
     fi
-    mv "$KG.next" "$KG" || die "production armed, but the known-good record was not published (experiments refuse to begin)"
+    if ! { systemctl --user enable --now dsv41-watchdog.timer && systemctl --user is-enabled --quiet dsv41-watchdog.timer \
+        && [[ $(unit_state here dsv41-watchdog.timer) == active ]] \
+        && { [[ -n ${DSV41_RECOVERING:-} ]] || mv "$KG.next" "$KG"; }; }; then
+        # An adoption that did not commit must not leave the candidate armed next to the recovery.
+        [[ -z ${DSV41_ADOPT:-} ]] || systemctl --user disable --now dsv41-watchdog.timer 2>/dev/null || true
+        die "watchdog timer not enabled and running, or the known-good record not published (experiments refuse to begin)"
+    fi
     [[ -z ${DSV41_ADOPT:-} ]] || exec 9>&-
+    if [[ -n ${DSV41_RECOVERING:-} ]]; then log "production re-armed with the known-good kit $KIT"; return 0; fi
     log "production armed (a first check runs now when ${WATCHDOG_BOOT_S}s since start have passed): every ${WATCHDOG_EVERY_S}s and ${WATCHDOG_BOOT_S}s after boot (kit $KIT)"
 }
 
@@ -1087,7 +1090,11 @@ kg_get() { sed -n "s/^$1=//p" "$KG" 2>/dev/null; }  # KEY -> value from the know
 armed_kit() {  # -> the staged kit the enabled, running production watchdog runs; fails otherwise
     systemctl --user is-enabled --quiet dsv41-watchdog.timer || return 1
     [[ $(unit_state here dsv41-watchdog.timer) == active ]] || return 1
-    sed -n 's|^ExecStart=/bin/bash \(.*\)/window\.sh watchdog$|\1|p' "$HOME/.config/systemd/user/dsv41-watchdog.service"
+    watchdog_unit_kit
+}
+
+watchdog_unit_kit() {  # -> the kit the installed production watchdog unit runs, armed or not
+    sed -n 's|^ExecStart=/bin/bash \(.*\)/window\.sh watchdog$|\1|p' "$HOME/.config/systemd/user/dsv41-watchdog.service" 2>/dev/null
 }
 
 rc_note() {  # recovery log line (journal and $R/windows/recovery.log)
@@ -1281,6 +1288,15 @@ cmd_recover() {  # exit 0: done, or a person must look; non-zero: systemd runs i
         { (( rc <= 1 )) && mv "$EXP.tmp" "$EXP"; } || return 1
     fi
     [[ $(kg_get kit) == "$KIT" ]] || { rc_note "ATTENTION: $KIT is not the known-good kit $(kg_get kit); a person must look"; return 0; }
+    # One owner: a production watchdog of another kit (an adoption that did not commit) is disarmed first,
+    # so it cannot start its own kit while this recovery runs.
+    why=$(watchdog_unit_kit) || why=""  # no unit installed: nothing to disarm
+    if [[ -n $why && $why != "$KIT" ]]; then
+        systemctl --user disable --now dsv41-watchdog.timer || { rc_note "could not disarm the watchdog of $why; retrying"; return 1; }
+        { stopped "$(unit_state here dsv41-watchdog.timer)" && wait_check_done; } \
+            || { rc_note "the watchdog of $why is still running; retrying"; return 1; }
+        rc_note "disarmed the production watchdog of $why"
+    fi
     # Fail closed while a host is unreachable; recovery time counts from when both answer.
     peer systemctl --user show-environment >/dev/null 2>&1 || { rc_note "ATTENTION: worker unreachable; recovery waits for it"; return 1; }
     touch "$R/production/recovering" || return 1  # from here on, manual fences refuse
@@ -1297,8 +1313,9 @@ cmd_recover() {  # exit 0: done, or a person must look; non-zero: systemd runs i
         ( cmd_restore watchdog-recovery "$LABEL" ) || { rc_note "restore of $LABEL incomplete; retrying"; return 1; }
         if bind_window; then rc_note "window $LABEL still open after the restore; retrying"; return 1; fi
     fi
-    if ! bind_window && ! present dsv41-lil-serve.service; then
+    if ! bind_window; then
         # 2. Nothing serves: restore the known-good manifest on both nodes (this kit's own install).
+        ! present dsv41-lil-serve.service || { rc_note "a serve unit runs with no open window; retrying"; return 1; }
         [[ $(flare_procs here) == none && $(flare_procs peer_probe) == none ]] \
             || { rc_note "a flare process runs with no window open; retrying"; return 1; }
         { local_fn install_node && peer_fn install_node; } >/dev/null \

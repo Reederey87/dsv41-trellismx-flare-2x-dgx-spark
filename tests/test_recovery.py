@@ -446,6 +446,23 @@ def test_recover_retries_when_a_foreign_window_appears_while_it_waits(tmp_path):
     assert "is not a known-good start" in log_text(tmp_path) and exists(tmp_path, "production/experiment")
 
 
+def test_recover_first_disarms_a_production_watchdog_of_another_kit(tmp_path):
+    setup = (CANDIDATE + 'mkdir -p "$HOME/.config/systemd/user"; '
+             'echo "ExecStart=/bin/bash $R/kit/candidate/window.sh watchdog" > "$HOME/.config/systemd/user/dsv41-watchdog.service"; '
+             'echo "$R/kit/candidate" > "$R/state/armed"\n')
+    recover(tmp_path, setup, expect=0, SERVE_OK="1", WATCHDOG_SERVES="1")
+    log = calls(tmp_path)
+    assert log.index("systemctl --user disable --now dsv41-watchdog.timer") < log.index(
+        "restore watchdog-recovery lil-20261227T100000Z")
+    assert "disarmed the production watchdog" in log_text(tmp_path)
+
+
+def test_recover_waits_for_a_departing_serve_before_it_installs(tmp_path):
+    recover(tmp_path, 'touch "$R/state/serve"\n', expect=1)
+    assert "a serve unit runs with no open window" in log_text(tmp_path)
+    assert not any(c.startswith(("local_fn", "arm")) for c in calls(tmp_path))
+
+
 def test_recover_without_an_experiment_clears_a_stale_recovering_marker(tmp_path):
     recover(tmp_path, 'rm -f "$EXP"; touch "$R/production/recovering"\n', expect=0)
     assert not exists(tmp_path, "production/recovering") and "recovery_disable" in calls(tmp_path)
@@ -534,7 +551,7 @@ def test_adopt_with_the_real_arm_publishes_the_candidate_record_with_its_token(t
 
 
 @pytest.mark.parametrize(("env", "message"), [
-    ({"ENABLE_RC": "1"}, "could not enable the watchdog timer"),
+    ({"ENABLE_RC": "1"}, "watchdog timer not enabled and running"),
     ({"BLOCK_SECOND": "1"}, "adoption not committed"),  # the candidate failed while the arm ran
 ])
 def test_an_interrupted_adoption_keeps_the_old_record_and_recovery_rolls_it_back(tmp_path, env, message):
@@ -545,6 +562,7 @@ def test_an_interrupted_adoption_keeps_the_old_record_and_recovery_rolls_it_back
     assert (tmp_path / "production" / "known-good").read_text().startswith(f"kit={tmp_path}/kit/known\n")
     marker = (tmp_path / "production" / "experiment").read_text()
     assert f"adopting={tmp_path}/kit/candidate" in marker
+    assert not exists(tmp_path, "state/armed")  # the candidate is not left armed next to the recovery
     # The recovery deadline then runs from the known-good kit and rolls the adoption back.
     recover(tmp_path, 'rm -f "$R/calls"\n', expect=0, REAL_ARM="1", SERVE_OK="1", WATCHDOG_SERVES="1")
     assert "was not committed" in log_text(tmp_path) and "recovered: known-good" in log_text(tmp_path)
