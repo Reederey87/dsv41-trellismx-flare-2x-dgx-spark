@@ -2,9 +2,8 @@
 
 This window brings up the published `local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE`
 GB10 core (gb10 branch, commit `72eace01`, deployment `gb10-tp2-cluster`). It runs on the prebuilt
-Flare v0.7.11 release binary across both Sparks. It began as the control arm for the self-built
-TrellisMX v2 port (TODO W3-1 / W3-23). On 2026-12-26 the owner made it the cluster's production
-recipe: it keeps serving, GLM is never loaded, and the production watchdog (below) starts it at boot
+Flare v0.7.11 release binary across both Sparks. On 2026-12-26 the owner made it the cluster's
+production recipe: it keeps serving, GLM is never loaded, and the production watchdog (below) starts it at boot
 and after a failure.
 
 ## No-GLM mode (owner decision, 2026-12-26)
@@ -46,7 +45,10 @@ to production closes window 2 with the new kit's `window.sh restore`.
 
 1. Commit, then on the Mac run `windows/lil-gb10/stage.sh`. It copies exactly the committed files,
    plus the pinned tokenizer, to `/home/nvidia/dsv41-flare/kit/<commit>/` on the head. That folder is
-   never overwritten.
+   never overwritten. The tokenizer is not in Git: download `tokenizer.json` from
+   `deepseek-ai/DeepSeek-V4.1-Flash-1214` at revision `8108c1f477ea07125394e8be834696f6f9b13cfe` and point `TOKENIZER=` at it (the
+   default is `../inputs-isolated/base-meta/tokenizer.json` next to the checkout). `stage.sh` refuses
+   a file whose sha256 differs from `TOKENIZER_SHA256` in `window.conf`.
 2. No downtime: `window.sh install`, then `window.sh preflight`. Preflight checks, on both nodes:
    the pinned executable digest, kernel, driver, `vm.min_free_kbytes`, publisher and config, disk
    space, and that no stray candidate process, unit or open window label exists. It also checks

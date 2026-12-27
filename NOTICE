@@ -1,23 +1,13 @@
 DeepSeek-V4.1-Flash-1214 TrellisMX on 2x DGX Spark (Flare)
 Copyright 2026 Reederey87
 
-This kit adapts work from these projects. Their licences and notices apply to the parts taken
-from them:
+This kit's code is the author's own; some scripts are shared with the author's other Apache-2.0
+kits. The kit downloads and runs, but does not include or redistribute, these components. Their
+licences apply to them:
 
-- TrellisMX-v2 (brandonmmusic-max/TrellisMX-v2) - Apache-2.0
-- NVIDIA Hyperflare inference engine (Flare) and its recipes - Apache-2.0,
-  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES; recipes also Copyright 2026 Flare community
-  contributors
-- FlashInfer - Apache-2.0
-- DeepSeek-V4.1-Flash-1214 model weights (deepseek-ai) - MIT
-- DeepSeek-V4.1-Flash-1214-TrellisMX-v2-Flare model files (brandonmusic) - MIT
-- DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE package (local-inference-lab), served by the
-  production recipe and not redistributed here - MIT
+- NVIDIA Hyperflare inference engine (Flare) - Apache-2.0,
+  Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
+- DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE package (local-inference-lab) - MIT
+- DeepSeek-V4.1-Flash-1214 tokenizer (deepseek-ai) - MIT
 
-Modified files: the patches in patches/recipes/ change hyperflare-recipes source files. Each patch
-states what it changes. tests/fixtures/npk2_lock.json is an unmodified copy of the author's codec
-lock from the model repository (MIT). The code under overlay/hyperflare_recipes/ is new code written for this
-kit that is installed into a hyperflare-recipes checkout.
-
-Any core or package built with this kit must carry this NOTICE, CREDITS.md and the notices of the
-projects above.
+See CREDITS.md for the other projects this kit relies on or cites.

@@ -1,11 +1,8 @@
 # DeepSeek-V4.1-Flash-1214 on 2x DGX Spark (Flare)
 
 A kit to serve DeepSeek-V4.1-Flash-1214 on two NVIDIA DGX Spark (GB10) machines with the NVIDIA
-Hyperflare (Flare) v0.7.11 engine. It has two parts:
-
-- **A production recipe that runs today:** Local Inference Lab's 2.65 bpw TrellisMX package with
-  QAD, served by `windows/lil-gb10/`. Start here.
-- **A port in progress:** the 2.445 bpw TrellisMX v2 build, rebuilt for GB10.
+Hyperflare (Flare) v0.7.11 engine: Local Inference Lab's 2.65 bpw TrellisMX package with QAD,
+served by `windows/lil-gb10/`.
 
 ## Why this recipe for two DGX Sparks
 
@@ -13,8 +10,7 @@ If you own two DGX Sparks and want DeepSeek-V4.1-Flash-1214 on them today, this 
 deploy: the `windows/lil-gb10/` kit serving Local Inference Lab's
 [`DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE`](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE)
 package (`gb10` branch, deployment `gb10-tp2-cluster`) on NVIDIA's official Flare v0.7.11 engine. It
-runs in production on our own pair. The self-built TrellisMX v2 port described further down is still
-in progress.
+runs in production on our own pair.
 
 ### Why this quant
 
@@ -118,75 +114,18 @@ lowest available memory in the startup log and under load before you rely on it.
   tokenizer are checked by hash, and the publisher key by fingerprint.
 - One command to download, start, check identity, run a smoke test and keep serving.
 
-## The TrellisMX v2 port (in progress)
-
-Brandon M. Music's TrellisMX v2 package (2.445 bpw, trained with online QAD and on-policy
-distillation) is smaller than the 2.65 bpw build above, so on two Sparks it would leave more memory
-for the KV cache. It is published only for a single machine with two RTX PRO 6000 cards (SM120), and
-its decoding kernels do not run on the GB10 chip (SM121). This port rebuilds it for two Sparks. It
-then has to beat the production recipe above in a matched A/B test before it replaces it; that
-recipe stays as the rollback.
-
-| Step | What | State (2026-12-26) |
-|---|---|---|
-| 1 | Loader: the trained weights to safe files, every tensor mapped to the model, plus the speculative drafter and an export gate | **Done** (merged, Mac only, tested) |
-| 2 | Decoding kernels ported to GB10 (`sm_121a`) | **Research done, porting not started** |
-| 3 | Engine build and a small two-node test export | Not started |
-| 4 | Full export, then quality and speed tests against the production recipe | Not started |
-| 5 | Switch, only if it wins; the 2.65 bpw recipe is the rollback | Not started |
-
-What step 2's research found:
-
-- **The author's working kernels are CUDA C++ built for SM120.** Their CuTeDSL versions are
-  incomplete, so the port either rewrites them in CuTeDSL on a FlashInfer fork or compiles the CUDA
-  C++ for `sm_121a`. Tile sizes, stages and shared memory have to come from probes on GB10, not
-  from the RTX PRO 6000 kernels.
-- **The GB10 memory is slower** (LPDDR5x, about 273 GB/s), so the decode kernels need their own
-  tuning; a bandwidth estimate puts the target at about 48–63 tok/s for one request.
-- **DeepSeek's own DeepInfer engine does not help directly:** its MoE and mHC kernels need SM100
-  features GB10 lacks, and it does not know the TrellisMX codec. Its model code is still useful as
-  a numeric reference for correctness tests.
-- **The Engram tables are shared.** The 1214 Engram files in the 2.65 bpw package are byte-identical
-  to the TrellisMX v2 package's, so the port reuses the ones already on the nodes.
-- **The production recipe doubles as the port's baseline.** Its speed and memory receipts are the
-  numbers the port has to beat.
-
-The export gate refuses every export until the step 2 kernels exist. Design and findings:
-`docs/wave-1-loader-drafter.md`.
-
 ## Layout
 
 | Path | What |
 |---|---|
-| `windows/lil-gb10/` | The production recipe: controller, settings, memory watchdog, smoke test, speed matrix. Its README is the runbook. |
-| `overlay/hyperflare_recipes/recipes/deepseek41/npk2/` | NPK2 contract, schema adapter, provenance map, loader, export gate, drafter. Installed into a recipes checkout. |
-| `patches/recipes/` | Small patches to the pinned recipes commit. |
-| `tools/` | Header fetcher, safe `.pt` converter, input lock builder, overlay installer. |
-| `recipes/inputs.lock.json` | Pinned inputs: HF commits, file hashes and sizes, upstream commits. Generated. |
-| `tests/` | Unit tests (synthetic tensors plus real headers). |
-| `docs/` | Wave notes and research. |
+| `windows/lil-gb10/` | The recipe: controller, settings, memory watchdog, smoke test, speed matrix. Its README is the runbook. |
+| `tests/` | Unit tests for the controller and its helpers. |
 
 ## Running the tests
 
 ```bash
-uv sync
-DSV41_INPUTS=/path/to/inputs-isolated uv run pytest -q
+uv run pytest -q
 ```
-
-`DSV41_INPUTS` points to the isolated input folder: model metadata, fetched headers, the vetted
-conversion index and the small adapter files (about 15 MB). The large rank files and base weights
-are never needed on the Mac. Tests that need the folder skip when it is absent; the synthetic tests
-always run.
-
-## Installing the overlay into a recipes checkout
-
-```bash
-uv run python tools/install_overlay.py /path/to/hyperflare-recipes --dry-run
-uv run python tools/install_overlay.py /path/to/hyperflare-recipes
-```
-
-The installer refuses a checkout that is not at the pinned commit, is not clean, or already has the
-package.
 
 ## Credits
 
@@ -202,10 +141,8 @@ This kit stands on other people's work. Thank you to:
   this recipe serves (MIT): its quantization, its 268M-token QAD, the signed GB10 deployment, and the
   published quality and speed tests. Also for `hyperflare-recipes` and their FlashInfer and b12x
   kernel work.
-- **Brandon M. Music** for [TrellisMX v2](https://github.com/brandonmmusic-max/TrellisMX-v2) and the
-  [2.445 bpw TrellisMX v2 package](https://huggingface.co/brandonmusic/DeepSeek-V4.1-Flash-1214-TrellisMX-v2-Flare)
-  (MIT), trained with online QAD and on-policy distillation, which the port in this repository builds
-  for GB10. **Lambda Inc.** donated the compute for that training.
+- **Brandon M. Music** for creating [TrellisMX](https://github.com/brandonmmusic-max/trellismx-sub3bit-engram-kit),
+  whose four-rate per-expert format the package this recipe serves builds on.
 - **Luke Alonso** (b12x kernels) and **Martin Vit** (Flare multi-GPU and collective work).
 - **Joshua Cartu** for the WARMIND DGX Spark guide, whose zero-swap memory reserve this recipe uses.
 - **eidonix (D-Rock)** for the PRQ GB10 Flare package and its published DGX Spark measurements,
