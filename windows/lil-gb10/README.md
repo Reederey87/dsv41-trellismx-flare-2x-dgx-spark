@@ -417,8 +417,9 @@ lost worker telemetry.
   six-task bench yet: the first window run with it calibrates it. A calibration changes the registered noise only
   by a rule written before its blocks run. Window 1b's rule kept, per endpoint, the larger of the six-task value
   (four blocks, 3 degrees of freedom) and the current one, each with its own degrees of freedom; every six-task
-  value came out smaller, so the values above stand, and they give an interval as wide or wider than the six-task
-  values would. The pair variance pools the registered value with this
+  value came out smaller, so the values above stand. Because the interval also pools this session's spread, the
+  carried-over values can give a narrower or a wider interval than the six-task values would, depending on that
+  spread. The pair variance pools the registered value with this
   session's spread, and the one-sided 90% bounds use Student t with both sets of degrees of freedom. This is
   exact only when the session's noise equals the registered noise. **PASS** when the lower bound is above minus
   the margin, **REGRESSION** when the upper bound is below it, else **INCONCLUSIVE**, which blocks adoption. A
