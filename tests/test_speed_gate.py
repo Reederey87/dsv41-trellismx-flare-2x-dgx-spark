@@ -9,6 +9,7 @@ import importlib.util
 import json
 import math
 import random
+import statistics
 import sys
 import threading
 import uuid
@@ -38,7 +39,7 @@ LENGTHS, CONCURRENCY, TASKS = (8192, 32768), (1, 2, 4, 8), ("prose", "code", "st
 
 def manifest(window, reps=3, **change):
     return dict({"schema": 1, "engine": "flare", "seed": 20261230, "model": "m", "tokenizer_sha256": "t",
-                 "temperature": 1.0, "top_p": {"deepseek": 1.0}, "reps": reps, "decode_budget": 512,
+                 "temperature": 1.0, "top_p": {"deepseek": 1.0}, "reps": reps, "c1_reps": reps + 2, "decode_budget": 512,
                  "warmup": "full", "tasks": list(TASKS), "max_model_len": 1048576, "lengths": list(LENGTHS),
                  "concurrency": list(CONCURRENCY), "window": window, "server_start": f"{uuid.uuid5(uuid.NAMESPACE_URL, window)}:{len(window)}"}, **change)
 
@@ -47,30 +48,44 @@ def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+ENDPOINTS = ("prefill", "decode", "decode_c1", "acceptance", "step_c1")
+
+
+def decode_row(task, rep, conc, rate, accept, step):
+    """A decode cell whose counters are whole and agree with each other, as the bench writes them."""
+    drafts = 1000 * conc  # request-rounds that carried a draft; every round did
+    accepted = round((accept - 1) * drafts)
+    return {"kind": "decode", "task": task, "sampler": "deepseek", "rep": rep, "concurrency": conc,
+            "foreign_requests": 0, "acceptance_length": 1 + accepted / drafts,
+            "speculative_delta": {"accepted": float(accepted), "drafts": float(drafts), "rounds": float(drafts),
+                                  "draft_tokens": float(7 * drafts)},
+            "requests": [{"decode_tok_s": rate, "decode_span_s": 1000 / step,
+                          "input_sha256": sha(f"d{task}-{rep}-{i}")} for i in range(conc)]}
+
+
 def receipt(path: Path, scale: dict, rng: random.Random, block_noise=0.003, rep_noise=0.005, foreign=0, reps=3,
             **manifest_change):
-    """One bench file: every prefill and decode cell, with block-level and rep-level noise."""
-    block = {k: 1 + rng.gauss(0, block_noise) for k in ("prefill", "decode", "acceptance", "step_c1")}
-    rows = [{"manifest": manifest(f"lil-{path.stem}", reps, **manifest_change)}]
-    for rep in range(reps):
+    """One bench file: every prefill and decode cell, with block-level and rep-level noise. scale["decode_c1"]
+    changes only the batch-1 decode rates."""
+    block = {k: 1 + rng.gauss(0, block_noise) for k in ENDPOINTS}
+    head = manifest(f"lil-{path.stem}", reps, **manifest_change)
+    rows = [{"manifest": head}]
+    for rep in range(head["c1_reps"]):
         for conc in CONCURRENCY:
-            for length in LENGTHS:
+            if rep >= reps and conc != 1:
+                continue
+            for length in LENGTHS if rep < reps else ():
                 value = 2000 * scale.get("prefill", 1) * block["prefill"] * (1 + rng.gauss(0, rep_noise))
                 rows.append({"kind": "prefill", "rep": rep, "concurrency": conc, "length": length,
                              "foreign_requests": foreign,
                              "requests": [{"prefill_tok_s": value, "input_sha256": sha(f"p{length}-{rep}-{i}")}
                                           for i in range(conc)]})
             for task in TASKS:
-                rate = 40 / conc ** 0.3 * scale.get("decode", 1) * block["decode"] * (1 + rng.gauss(0, rep_noise))
+                c1 = scale.get("decode_c1", 1) * block["decode_c1"] if conc == 1 else 1
+                rate = 40 / conc ** 0.3 * scale.get("decode", 1) * block["decode"] * c1 * (1 + rng.gauss(0, rep_noise))
                 accept = 2.5 * scale.get("acceptance", 1) * block["acceptance"] * (1 + rng.gauss(0, rep_noise))
                 step = 20 * scale.get("step_c1", 1) * block["step_c1"] * (1 + rng.gauss(0, rep_noise))
-                drafts = 100 * conc  # request-rounds that carried a draft; every round did
-                rows.append({"kind": "decode", "task": task, "sampler": "deepseek", "rep": rep, "concurrency": conc,
-                             "foreign_requests": 0, "acceptance_length": accept,
-                             "speculative_delta": {"accepted": (accept - 1) * drafts, "drafts": drafts,
-                                                   "rounds": drafts, "draft_tokens": 7 * drafts},
-                             "requests": [{"decode_tok_s": rate, "decode_span_s": 100 / step,
-                                           "input_sha256": sha(f"d{task}-{rep}-{i}")} for i in range(conc)]})
+                rows.append(decode_row(task, rep, conc, rate, accept, step))
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     return str(path)
 
@@ -97,17 +112,23 @@ def why(result):
 def test_an_unchanged_arm_passes_in_a_session_much_quieter_than_registered(tmp_path, seed):
     result = gate.verdict(gate.DEFAULT_SPEC, abba(tmp_path, seed=seed, block_noise=0.001))
     assert result["overall"] == "ADOPT-OK", result["endpoints"]
-    assert set(result["endpoints"]) == {"prefill", "decode", "acceptance", "step_c1"}
+    assert set(result["endpoints"]) == set(ENDPOINTS) and not result["endpoints"]["step_c1"]["gated"]
 
 
 @pytest.mark.parametrize(("inject", "endpoint"), [({"decode": -0.03}, "decode"), ({"prefill": -0.02}, "prefill"),
                                                   ({"acceptance": -0.03}, "acceptance"),
-                                                  ({"step_c1": -0.03}, "step_c1")])
+                                                  ({"decode_c1": -0.03}, "decode_c1")])
 @pytest.mark.parametrize("seed", range(5))
 def test_an_injected_margin_loss_in_these_seeded_sessions_does_not_pass(tmp_path, inject, endpoint, seed):
     result = gate.verdict(gate.DEFAULT_SPEC, abba(tmp_path, seed=seed), inject)
     assert result["endpoints"][endpoint]["verdict"] != "PASS"
     assert result["overall"] != "ADOPT-OK"
+
+
+def test_a_batch_one_slowdown_the_all_sequence_score_misses_reverts(tmp_path):
+    result = gate.verdict(gate.DEFAULT_SPEC, abba(tmp_path, {"decode_c1": 0.89}))
+    assert result["endpoints"]["decode"]["verdict"] == "PASS"  # batch 1 is a small share of all sequences
+    assert result["endpoints"]["decode_c1"]["verdict"] == "REGRESSION" and result["overall"] == "REVERT"
 
 
 def test_a_large_regression_reverts(tmp_path):
@@ -132,10 +153,21 @@ def test_pairs_that_disagree_widen_the_interval_past_the_registered_noise(tmp_pa
     assert loud["half_width_pct"] > quiet["half_width_pct"] and 1 < loud["session_noise_ratio"] < 3.5
 
 
-def test_a_session_far_noisier_than_registered_is_inconclusive(tmp_path):
-    decode = gate.verdict(gate.DEFAULT_SPEC, ab_ba(tmp_path, 0.94, 1.03))["endpoints"]["decode"]
+def test_a_session_far_noisier_than_registered_is_inconclusive_even_inside_the_margin(tmp_path):
+    result = gate.verdict(gate.DEFAULT_SPEC, ab_ba(tmp_path, 0.98, 1.03))
+    decode = result["endpoints"]["decode"]
     assert decode["verdict"] == "INCONCLUSIVE" and "recalibrate" in decode["why"]
-    assert decode["per_pair_pct"][0] < -5 < 2 < decode["per_pair_pct"][1]
+    assert decode["lower_pct"] > -decode["margin_pct"] and decode["session_noise_ratio"] > 3.5
+    assert "recalibrate" in gate.markdown(result)  # the reason is in the report, not only the JSON
+
+
+def test_the_pooled_interval_with_session_spread_is_the_registered_arithmetic():
+    spec = gate.DEFAULT_SPEC
+    a, b1, b2 = ({"prefill|L8192|C1": {0: v}} for v in (100.0, 99.0, 100.5))
+    e = gate.endpoint_verdict(spec, "prefill", [a, b1, b2, a], [(0, 1), (3, 2)])
+    d = [math.log(0.99), math.log(1.005)]
+    pooled = (3 * 2 * 0.011 ** 2 + statistics.variance(d)) / 4
+    assert e["half_width_pct"] == pytest.approx(100 * gate.t_quantile(0.10, 4) * math.sqrt(pooled / 2), abs=0.01)
 
 
 def test_foreign_requests_and_too_few_blocks_are_inconclusive(tmp_path):
@@ -152,20 +184,59 @@ def test_a_missing_metric_is_inconclusive(tmp_path):
     path = Path(blocks[2][1])
     rows = [json.loads(x) for x in path.read_text().splitlines()]
     for row in rows:
-        if row.get("kind") == "decode" and row["concurrency"] == 1:
+        if row.get("kind") == "decode" and row["concurrency"] == 8:
             row["speculative_delta"] = None  # the counters could not be read
             break
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     result = gate.verdict(gate.DEFAULT_SPEC, blocks)
-    for name in ("acceptance", "step_c1"):
-        assert result["endpoints"][name]["verdict"] == "INCONCLUSIVE", name
-    assert result["endpoints"]["decode"]["verdict"] == "PASS" and result["overall"] == "INCONCLUSIVE"
+    assert result["endpoints"]["acceptance"]["verdict"] == "INCONCLUSIVE" and result["overall"] == "INCONCLUSIVE"
+    for name in ("decode", "decode_c1", "step_c1"):  # step_c1 reads batch-1 cells only
+        assert result["endpoints"][name]["verdict"] == "PASS", name
+
+
+@pytest.mark.parametrize("change", [
+    {"speculative_delta": True}, {"speculative_delta": "err"}, {"speculative_delta": []},
+    {"acceptance_length": None}, {"acceptance_length": True}, {"acceptance_length": float("nan")},
+    {"acceptance_length": 9.0},  # disagrees with the counters
+    {"speculative_delta": {"accepted": 900.0, "drafts": 100.0, "rounds": 100.0, "draft_tokens": 700.0}},  # > tokens
+    {"speculative_delta": {"accepted": 10.0, "drafts": 100.0, "rounds": 90.0, "draft_tokens": 700.0}},  # > rounds
+    {"speculative_delta": {"accepted": 10.5, "drafts": 100.0, "rounds": 100.0, "draft_tokens": 700.0}},
+    {"speculative_delta": {"accepted": 10.0, "drafts": 100.0, "rounds": 100.0}},  # no draft_tokens
+    {"speculative_delta": {"accepted": True, "drafts": 100.0, "rounds": 100.0, "draft_tokens": 700.0}},
+    {"speculative_delta": {"accepted": 10.0, "drafts": 0.0, "rounds": 100.0, "draft_tokens": 700.0}},
+])
+def test_counters_that_disagree_or_are_not_counts_make_acceptance_inconclusive(tmp_path, change):
+    blocks = abba(tmp_path)
+    def corrupt(rows):
+        first = next(i for i, r in enumerate(rows) if r.get("kind") == "decode")
+        rows[first] = dict(rows[first], **change)
+        return rows
+    edit(blocks[1][1], corrupt)
+    assert gate.verdict(gate.DEFAULT_SPEC, blocks)["endpoints"]["acceptance"]["verdict"] == "INCONCLUSIVE"
+
+
+@pytest.mark.parametrize("span", [None, 0, True, float("nan"), -1.0])
+def test_a_bad_decode_time_makes_the_step_rate_inconclusive(tmp_path, span):
+    blocks = abba(tmp_path)
+
+    def bad(rows):
+        row = next(r for r in rows if r.get("kind") == "decode" and r["concurrency"] == 1)
+        row["requests"][0]["decode_span_s"] = span
+        return rows
+    edit(blocks[2][1], bad)
+    assert gate.verdict(gate.DEFAULT_SPEC, blocks)["endpoints"]["step_c1"]["verdict"] == "INCONCLUSIVE"
+
+
+def test_zero_accepted_drafts_is_a_valid_acceptance_of_one():
+    sample = {"rates": [1.0], "span": 1.0, "accepted": 0.0, "drafts": 50.0, "rounds": 50.0}
+    assert gate.pooled([sample]) == 1.0
 
 
 def test_strata_are_reported_but_not_gated_by_default(tmp_path):
     result = gate.verdict(gate.DEFAULT_SPEC, abba(tmp_path))
     assert {"decode:code", "decode:prose", "decode:structured", "decode:C1", "acceptance:C8"} <= set(result["strata"])
     assert not any(":" in k for k in result["endpoints"])
+    assert all(e["verdict"] == "-" and "lower_pct" not in e for e in result["strata"].values())  # effects only
 
 
 def test_the_spec_is_frozen_by_its_digest_and_refuses_a_margin_below_the_floor(tmp_path):
@@ -177,7 +248,45 @@ def test_the_spec_is_frozen_by_its_digest_and_refuses_a_margin_below_the_floor(t
     with pytest.raises(SystemExit):
         gate.main(["verdict", "--spec", str(out), "--expect-sha256", "0" * 64, *blocks])
     with pytest.raises(ValueError, match="0.5%"):
-        gate.check_spec(dict(gate.DEFAULT_SPEC, endpoints={"decode": {"metric": "d", "margin_pct": 0.2, "gated": True}}))
+        gate.check_spec(dict(gate.DEFAULT_SPEC, endpoints={"decode": dict(gate.DEFAULT_SPEC["endpoints"]["decode"],
+                                                                          margin_pct=0.2)}))
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    ({"schema": 1}, "schema"), ({"schema": True}, "schema"), ({"session_noise_max_ratio": 1}, "above 1"),
+    ({"session_noise_max_ratio": float("inf")}, "above 1"),
+    ({"endpoints": {"decode": {"score": "sequences", "margin_pct": 3.0, "noise_pct": 0.6, "noise_df": True,
+                               "gated": True}}}, "noise_df"),
+    ({"endpoints": {"decode": {"score": "sequences", "margin_pct": 3.0, "noise_pct": float("inf"), "noise_df": 7,
+                               "gated": True}}}, "noise_pct"),
+    ({"endpoints": {"decode": {"score": "median", "margin_pct": 3.0, "noise_pct": 0.6, "noise_df": 7,
+                               "gated": True}}}, "score must be"),
+    ({"endpoints": {"decode": {"score": "sequences", "margin_pct": 100.0, "noise_pct": 0.6, "noise_df": 7,
+                               "gated": True}}}, "100%"),
+    ({"endpoints": {"decode": {"score": "sequences", "concurrency": [], "margin_pct": 3.0, "noise_pct": 0.6,
+                               "noise_df": 7, "gated": True}}}, "concurrency"),
+])
+def test_a_malformed_or_old_spec_is_refused(change, message):
+    with pytest.raises(ValueError, match=message):
+        gate.check_spec(dict(gate.DEFAULT_SPEC, **change))
+
+
+@pytest.mark.parametrize("arms", ["A", "AB", "ABB", "ABA", "ABBAA"])
+def test_an_incomplete_or_unbalanced_window_is_inconclusive_not_a_crash(tmp_path, arms):
+    rng = random.Random(5)
+    blocks = [(arm, receipt(tmp_path / f"{arm}{i}.jsonl", {}, rng)) for i, arm in enumerate(arms)]
+    result = gate.verdict(gate.DEFAULT_SPEC, blocks)
+    assert result["overall"] == "INCONCLUSIVE" and "arm order" in why(result)
+
+
+def test_inject_refuses_a_fraction_that_would_zero_a_score(tmp_path):
+    out = tmp_path / "spec.json"
+    gate.main(["spec", "--out", str(out)])
+    digest = gate.spec_digest(json.loads(out.read_text()))
+    blocks = [f"{arm}{i}={path}" for i, (arm, path) in enumerate(abba(tmp_path))]
+    for bad in ("decode=-1.0", "decode=-2", "nothing=-0.03"):
+        with pytest.raises(SystemExit):
+            gate.main(["verdict", "--spec", str(out), "--expect-sha256", digest, "--inject", bad, *blocks])
 
 
 # --- the verdict refuses receipts that are not one registered experiment ---------------------------------
@@ -196,6 +305,9 @@ def drop(kind, rep=None, first_only=True):
 
 @pytest.mark.parametrize(("change", "message"), [
     (drop("decode"), "full registered matrix"),
+    (lambda rows: [r for r in rows if not (r.get("kind") == "decode" and r["rep"] == 4)], "full registered matrix"),
+    (lambda rows: [dict(r, manifest=dict(r["manifest"], c1_reps=1)) if "manifest" in r else r for r in rows],
+     "c1_reps"),
     (drop("prefill", rep=2, first_only=False), "full registered matrix"),
     (lambda rows: [rows[0], dict(rows[1], skipped="above the server cap"), *rows[2:]], "skipped"),
     (lambda rows: rows + [rows[1]], "recorded twice"),
@@ -467,7 +579,8 @@ def test_bench_records_cells_the_gate_reads(tmp_path, monkeypatch):
     assert decode[0]["acceptance_length"] == pytest.approx(1 + 6 / 4) and decode[0]["gpu_ms_per_round"] == pytest.approx(3)
     blocks = list(zip("ABBA", map(str, files), strict=True))
     result = gate.verdict(gate.DEFAULT_SPEC, blocks)
-    assert set(result["endpoints"]) == {"prefill", "decode", "acceptance", "step_c1"} and not result["failed_cells"]
+    assert set(result["endpoints"]) == set(ENDPOINTS) and not result["failed_cells"]
+    assert sum(1 for r in decode if r["concurrency"] == 1) == 6 * 8  # six tasks, the default 8 batch-1 reps
     assert all("effect_pct" in e for e in result["endpoints"].values()), result["endpoints"]
 
 

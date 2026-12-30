@@ -168,6 +168,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--reps", type=int, default=3)
+    parser.add_argument("--c1-reps", type=int, default=8,
+                        help="decode reps at concurrency 1 (at least --reps): batch 1 is most live traffic")
     parser.add_argument("--seed", type=int, default=20261115)
     parser.add_argument("--lengths", default="8192,16384,32768,65536,131072")
     parser.add_argument("--concurrency", default="1,2,4,8")
@@ -181,8 +183,8 @@ def main():
     parser.add_argument("--server-pid", type=int, help="rank 0's MainPID (window.sh passes it), for server_start")
     args = parser.parse_args()
     args.base = args.base.rstrip("/")
-    if args.reps < 1 or args.decode_tokens < 2:
-        parser.error("positive reps and decode budget >=2 required")
+    if args.reps < 1 or args.decode_tokens < 2 or args.c1_reps < args.reps:
+        parser.error("positive reps, --c1-reps at least --reps and decode budget >=2 required")
     samplers = list(SAMPLERS) if args.sampler == "both" else [args.sampler]
     vocab = vocabulary(args.tokenizer)
     cap = server_cap(args.base, args.model)
@@ -192,7 +194,7 @@ def main():
                 "temperature": 1.0, "top_p": {name: SAMPLERS[name] for name in samplers},
                 "slot_cap": args.slot_cap, "warmup": args.warmup, "tasks": [t for t, _ in TASKS],
                 "window": args.window or args.out.resolve().parent.name, "server_start": server_start(args.server_pid),
-                "reps": args.reps, "decode_budget": args.decode_tokens,
+                "reps": args.reps, "c1_reps": args.c1_reps, "decode_budget": args.decode_tokens,
                 "lengths": [int(x) for x in args.lengths.split(",")],
                 "concurrency": [int(x) for x in args.concurrency.split(",")],
                 "foreign_requests_definition": "flare_http_requests_total delta minus the requests the cell sent",
@@ -302,6 +304,27 @@ def main():
             return {"speculative_delta": delta, "acceptance_length": 1 + delta["accepted"] / delta["drafts"],
                     "draft_accept_rate": delta["accepted"] / delta["draft_tokens"]}
 
+        def decode(rep, concurrency):
+            for (task, prompt), sampler in itertools.product(TASKS, samplers):
+                bodies = []
+                for i in range(concurrency):
+                    item = body(args.seed + i, sampler)
+                    nonce = digest([args.seed, rep, concurrency, task, sampler, i])[:24]
+                    item.update(messages=[{"role": "user", "content": f"Session {nonce}. {prompt}"}], max_tokens=args.decode_tokens)
+                    bodies.append(item)
+                rows, wall, raw_before, raw_after, extra = cell("/v1/chat/completions", bodies)
+                (before, before_pos), (after, after_pos) = metrics(raw_before), metrics(raw_after)
+                record = {"kind": "decode", "task": task, "sampler": sampler, "rep": rep,
+                          "concurrency": concurrency, "slot_cap": args.slot_cap, "wall_s": wall, "requests": rows,
+                          "aggregate_tok_s": sum(r["completion_tokens"] for r in rows) / wall,
+                          **speculative(before, after), **extra}
+                if "unavailable" not in before and "unavailable" not in after and (before_pos or after_pos):
+                    try:
+                        record["per_position_acceptance"] = per_position_delta(before_pos, after_pos)
+                    except ValueError as error:
+                        record["per_position_note"] = str(error)
+                emit(record)
+
         warm_up()
         for rep in range(args.reps):
             for concurrency in map(int, args.concurrency.split(",")):
@@ -322,25 +345,10 @@ def main():
                         row["prefill_tok_s"] = row["prompt_tokens"] / row["ttft_s"]
                     emit({"kind": "prefill", "rep": rep, "concurrency": concurrency, "length": length,
                           "slot_cap": args.slot_cap, "wall_s": wall, "requests": rows, **extra})
-                for (task, prompt), sampler in itertools.product(TASKS, samplers):
-                    bodies = []
-                    for i in range(concurrency):
-                        item = body(args.seed + i, sampler)
-                        nonce = digest([args.seed, rep, concurrency, task, sampler, i])[:24]
-                        item.update(messages=[{"role": "user", "content": f"Session {nonce}. {prompt}"}], max_tokens=args.decode_tokens)
-                        bodies.append(item)
-                    rows, wall, raw_before, raw_after, extra = cell("/v1/chat/completions", bodies)
-                    (before, before_pos), (after, after_pos) = metrics(raw_before), metrics(raw_after)
-                    record = {"kind": "decode", "task": task, "sampler": sampler, "rep": rep,
-                              "concurrency": concurrency, "slot_cap": args.slot_cap, "wall_s": wall, "requests": rows,
-                              "aggregate_tok_s": sum(r["completion_tokens"] for r in rows) / wall,
-                              **speculative(before, after), **extra}
-                    if "unavailable" not in before and "unavailable" not in after and (before_pos or after_pos):
-                        try:
-                            record["per_position_acceptance"] = per_position_delta(before_pos, after_pos)
-                        except ValueError as error:
-                            record["per_position_note"] = str(error)
-                    emit(record)
+                decode(rep, concurrency)
+        if 1 in map(int, args.concurrency.split(",")):  # the extra batch-1 decode reps
+            for rep in range(args.reps, args.c1_reps):
+                decode(rep, 1)
     if skipped:  # the matrix is incomplete: G4 fails, but every other row is already written
         raise SystemExit(f"{skipped} prefill rows skipped: longer than the server's max_model_len {cap}")
 
