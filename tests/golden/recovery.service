@@ -1,0 +1,13 @@
+[Unit]
+Description=DeepSeek recovery transaction (known-good kit /home/nvidia/dsv41-flare/kit/0123456789ab)
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /home/nvidia/dsv41-flare/kit/0123456789ab/window.sh recover
+Restart=on-failure
+RestartSec=120s
+TimeoutStartSec=14400s
+
+[Install]
+WantedBy=default.target

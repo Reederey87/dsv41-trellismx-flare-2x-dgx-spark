@@ -5,12 +5,9 @@
 # Commands:
 #   install        both nodes: Flare v0.7.11 release binary, publisher profile, config (no downtime)
 #   preflight      read-only checks on both nodes (no downtime)
-#   window         the whole window, run inside the transient unit dsv41-lil-window:
-#                  fence, download, wait-download, start, wait-ready, identity, smoke, bench, restore;
-#                  any failed step aborts (which restores GLM T)
 #   serve [--auto] (unit dsv41-lil-serve) fence and download when no window is open, then
-#                  wait-download, start, wait-ready, identity, smoke, keep, bench. The candidate stays serving and GLM
-#                  stays stopped. A failed step before keep aborts (which restores GLM T); a failed
+#                  wait-download, start, wait-ready, identity, smoke, keep, bench. The candidate stays serving.
+#                  A failed step before keep aborts (which stops the candidate); a failed
 #                  bench after keep is only logged, so a working server is not torn down. --auto (the
 #                  production watchdog) resolves the core offline from the local cache and skips the bench
 #   arm | disarm   production: install and enable the dsv41-watchdog timer (pinned to this staged kit),
@@ -29,26 +26,32 @@
 #   ingress open|close|status  the client gate (127.0.0.1:INGRESS_PORT -> API_PORT): open only for the kept,
 #                  healthy known-good arm outside an experiment and a bench; closed by every fence, restore,
 #                  experiment begin and night, and bound to rank 0's unit (stopping that rank stops the gate)
+#   store [check FILE]  the shared store's manifest (trust.toml, config.toml, publisher, cores/ listing) on
+#                  both nodes, or compare it with an earlier one (TODO M-6); exit 1 on any difference
+#   probe          with serving stopped: resolve both ranks' cores offline with this kit's binary and show
+#                  that the shared store did not change (TODO M-6)
+#   attention [ack]  print the lines a person must read (every ATTENTION and "a person must look"), or
+#                  acknowledge them (moved to attention.acked); bin/morning.sh shows them
+#   prune DAYS     closed windows older than DAYS (7 or more) on both nodes: receipts kept, logs removed
 #   night | resume  planned stop: no automatic start until the next boot, gate closed, serving stopped;
 #                  resume undoes it without a reboot
 #   inspect OUTDIR CORE0 CORE1  flare inspect --all --json of each rank's own core, under the window lock,
 #                  only with no window open and no flare process (after experiment begin or night);
 #                  both files appear together in a new OUTDIR/inspect-<UTC time>/ folder (one rename)
 #   keep           start the health supervisor, disarm the dead-man timer, mark the window kept
-#   supervise LABEL  (unit dsv41-lil-supervise) after keep, restore GLM T when a rank, the head
+#   supervise LABEL  (unit dsv41-lil-supervise) after keep, stop the candidate when a rank, the head
 #                  watchdog or /health stays down; exits when the window closes
-#   fence [SECS]   arm the dead-man restore, disarm the GLM healers, stop GLM T on both ranks
+#   fence [SECS]   open a window: node checks, the dead-man restore armed, the window label published
 #   download | wait-download | start | wait-ready | identity | smoke | bench   single steps
 #   stop           stop both candidate ranks and confirm their processes are gone on both nodes
-#   restore        stop the candidate; with GLM_RETURN=1 also restore GLM T and re-arm its healers
-#                  (GLM_RETURN=0, the owner's choice since 2026-12-26: GLM is never started)
+#   restore        stop the candidate on both nodes and close the window
 #   abort REASON [LABEL]  record REASON, then restore; LABEL binds the abort to one window
 #   render RANK CORE      print the serving argv for a rank (used by start, identity and tests)
 #
 # Safety model: two locks. The window lock (windows/.lock) serialises every window change and is held
 # through the whole fence and restore. The production lock (production/.lock) serialises begin, adopt,
 # recover, arm, disarm, night and resume; a holder takes the window lock only briefly, after it (never the reverse).
-# Restore never starts GLM until the candidate is confirmed gone on both nodes. Each
+# A restore closes the window only when the candidate is confirmed gone on both nodes. Each
 # rank is bound (BindsTo) to its own node's memory watchdog and capped at RANK_MAX_S, so it
 # cannot outlive the watchdog. With production armed, the dsv41-watchdog timer runs after a reboot:
 # it waits for the worker, closes the window the reboot left behind, and starts the recipe again.
@@ -63,9 +66,9 @@ LABEL_FILE="$R/windows/current"
 KG="$R/production/known-good"   # the launch manifest `arm` records; recovery restores this arm
 EXP="$R/production/experiment"  # present while an experiment is open
 INHIBIT="/run/user/$(id -u)/dsv41-no-auto-start"  # set by `night`; tmpfs, so it ends with the boot
+ATTN="$R/production/attention"  # lines a person must read (TODO P0-6); `window.sh attention` shows them
 SSH_IN=(ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3)
 CANDIDATE="$R/bin/.*/flare run"
-GLM_PROC="$GLM_ROOT/.*/flare run"
 STATE=""
 LABEL=""
 
@@ -74,15 +77,26 @@ log() {  # best effort: a full disk must never stop an abort
     line="[$(date -u +%FT%TZ)] $*"
     printf '%s\n' "$line" >&2 || true
     if [[ -n $STATE && -d $STATE ]]; then printf '%s\n' "$line" >> "$STATE/controller.log" 2>/dev/null || true; fi
+    attention_note "$*"
+}
+attention_note() {  # TEXT: kept for a person when it asks for one; best effort, a repeat of the last line is skipped
+    [[ $1 == *ATTENTION* || $1 == *"a person must look"* ]] || return 0
+    # Under a short lock that `attention ack` also takes, so no line lands between its copy and its emptying,
+    # and the repeat check reads what ack left.
+    ( mkdir -p "${ATTN%/*}" && exec 4>>"$ATTN.lock" && flock -w 2 4 || exit 0
+      last=""
+      if [[ -s $ATTN ]]; then last=$(tail -n 1 "$ATTN" | sed 's/^\[[^]]*\] //') || last=""; fi
+      [[ $last == "$1" ]] || printf '[%s] %s\n' "$(date -u +%FT%TZ)" "$1" >> "$ATTN" ) 2>/dev/null || true
 }
 die() { log "FAIL: $*"; exit 1; }
 refuse() { log "REFUSED: $*"; exit 3; }  # a start refused before it touched anything
 here() { "$@"; }
 peer() { "${SSH_IN[@]}" -n "$WORKER" "$(printf '%q ' "$@")"; }
 peer_in() { "${SSH_IN[@]}" "$WORKER" "$(printf '%q ' "$@")"; }  # forwards stdin
+peer_timeout() { local s=$1; shift; timeout "$s" "${SSH_IN[@]}" -n "$WORKER" "$(printf '%q ' "$@")"; }  # SECS CMD...
 peer_probe() {  # peer, retried on ssh transport failure (255) only
-    local i rc
-    for i in 1 2 3; do
+    local rc
+    for _ in 1 2 3; do
         rc=0; peer "$@" || rc=$?
         [[ $rc == 255 ]] || return "$rc"
         sleep 5
@@ -166,9 +180,25 @@ install_node() {  # runs on each node with window.conf in the environment
     printf '%s ok\n' "$(hostname)"
 }
 
+install_allowed() {  # 0 when this kit may write the shared runtime tree now (TODO M-6); unknown refuses
+    local unit="$HOME/.config/systemd/user/dsv41-watchdog.service" kit enabled
+    [[ -e $EXP ]] && return 0
+    [[ -e $unit ]] || return 0  # a fresh cluster: no production watchdog installed yet
+    kit=$(watchdog_unit_kit) || return 1
+    [[ -n $kit ]] || return 1
+    [[ $kit == "$KIT" ]] && return 0
+    # Another kit's production: only when it is positively disarmed, not merely stopped for the night.
+    enabled=$(systemctl --user is-enabled dsv41-watchdog.timer 2>/dev/null) || true
+    [[ $enabled == disabled ]] && stopped "$(unit_state here dsv41-watchdog.timer)"
+}
+
 cmd_install() {
     mkdir -p "$R/windows"
+    tx_lock 60 || die "the production lock is busy"  # lock order: production, then window
     lock_wait 60 || die "another controller command holds the lock"
+    # The runtime tree (config.toml, trust.toml, cores/) is shared by every kit: outside an experiment only the
+    # production kit installs, so another kit cannot change what the next automatic start runs (TODO M-6).
+    install_allowed || die "production belongs to $(watchdog_unit_kit || echo 'an unreadable unit'): install another kit only inside an experiment (window.sh experiment begin), or after window.sh disarm"
     [[ -s $KIT/tokenizer.json ]] || die "stage tokenizer.json next to window.sh (it is not in Git)"
     [[ $(sha256sum "$KIT/tokenizer.json" | cut -d' ' -f1) == "$TOKENIZER_SHA256" ]] || die "tokenizer digest"
     install -m 0644 "$KIT/tokenizer.json" "$R/.tokenizer.tmp"
@@ -183,7 +213,8 @@ node_facts() {  # printed by both nodes; every probe failure prints ERR, never a
     v=$(uname -r) || v=ERR; echo "kernel=${v:-ERR}"
     v=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader) || v=ERR; echo "driver=${v:-ERR}"
     v=$(cat /proc/sys/vm/min_free_kbytes) || v=ERR; echo "min_free_kbytes=${v:-ERR}"
-    v=$(df -BG --output=avail "$R" | tail -1 | tr -dc 0-9) || v=ERR; echo "disk_free_gb=${v:-ERR}"
+    v=$(df -B1 --output=avail "$R" | tail -1 | tr -dc 0-9) && [[ -n $v ]] && v=$((v >> 30)) || v=ERR  # rounded down
+    echo "disk_free_gb=${v:-ERR}"
     v=$(du -s -BG "$R/cores" "$R/hf" | awk '{s += $1 + 0} END {print s + 0}') || v=ERR; echo "cores_gb=${v:-ERR}"
     v=$(sha256sum "$R/lil-publisher.json" | cut -d' ' -f1) || v=ERR; echo "publisher=${v:-ERR}"
     v=$(sha256sum "$R/config.toml" | cut -d' ' -f1) || v=ERR; echo "config=${v:-ERR}"
@@ -206,12 +237,17 @@ facts_problem() {  # HEAD_FACTS WORKER_FACTS [units] -> prints the first problem
         free=$(sed -n 's/^disk_free_gb=//p' <<<"$side"); used=$(sed -n 's/^cores_gb=//p' <<<"$side")
         [[ $free =~ ^[0-9]+$ && $used =~ ^[0-9]+$ ]] || { echo "disk probe unreadable"; return; }
         (( free + used >= DISK_NEED_GB )) || { echo "disk: ${free}G free + ${used}G downloaded < ${DISK_NEED_GB}G"; return; }
+        # Logs and receipts need room too: a full disk would stall the watchdog receipts and abort the window.
+        (( free >= MIN_DISK_FREE_GB )) || { echo "disk: only ${free}G free (logs and receipts need ${MIN_DISK_FREE_GB}G)"; return; }
         grep -qx 'stray=0' <<<"$side" || { echo "a candidate flare process is already running"; return; }
         if [[ -n $units ]]; then grep -qx 'units=0' <<<"$side" || { echo "a dsv41-lil unit is still loaded"; return; }; fi
     done
     for k in kernel driver config; do
         [[ $(grep "^$k=" <<<"$head") == "$(grep "^$k=" <<<"$worker")" ]] || { echo "nodes differ on $k"; return; }
     done
+    # Not only equal on both nodes: the config this kit writes (TODO M-6).
+    grep -qx "config=$(config_text | sha256sum | cut -d' ' -f1)" <<<"$head" \
+        || { echo "config.toml is not the one this kit installs (window.sh install)"; return; }
 }
 
 cmd_preflight() {
@@ -222,44 +258,9 @@ cmd_preflight() {
     why=$(facts_problem "$head" "$worker" units)
     [[ -z $why ]] || die "$why"
     [[ ! -s $LABEL_FILE ]] || die "window $(cat "$LABEL_FILE") is open or stale; run restore first"
-    if [[ $GLM_RETURN == 1 ]]; then
-        [[ $(unit_state here b12x-flare-production.service) == active ]] || die "GLM owner is not active"
-        systemctl --user is-enabled --quiet b12x-flare-production.service || die "GLM owner is not enabled (reboot safety)"
-        glm_healthy || die "GLM /health is not ok"
-    else
-        log "GLM_RETURN=0: GLM is never started; its health checks are skipped"
-    fi
     [[ $(sha256sum "$R/tokenizer.json" | cut -d' ' -f1) == "$TOKENIZER_SHA256" ]] || die "tokenizer digest"
     "$BIN" --version
     log "preflight ok"
-}
-
-glm_healthy() {
-    curl -fsS -m 10 "http://127.0.0.1:8001/health" 2>/dev/null \
-        | /usr/bin/python3 -c 'import json, sys; sys.exit(json.load(sys.stdin).get("status") != "ok")'
-}
-
-glm_stopped() {  # every probe must positively show GLM gone on both nodes
-    stopped "$(unit_state here b12x-flare-production.service)" \
-        && stopped "$(unit_state here b12x-flare@0.service)" \
-        && stopped "$(unit_state peer_probe b12x-flare@1.service)" \
-        && [[ $(procs here "$GLM_PROC") == none && $(procs peer_probe "$GLM_PROC") == none ]]
-}
-
-fence_glm() {  # returns non-zero on any failure; the caller restores
-    systemctl --user stop b12x-flare-production-watchdog.timer b12x-flare-production-watchdog.service || return 1
-    systemctl --user stop b12x-flare-tailscale.service || return 1
-    systemctl --user stop b12x-flare-production.service || return 1
-    local i
-    for i in $(seq 60); do
-        if glm_stopped; then
-            stopped "$(unit_state here b12x-flare-production-watchdog.timer)" || return 1
-            stopped "$(unit_state here b12x-flare-tailscale.service)" || return 1
-            return 0
-        fi
-        sleep 5
-    done
-    return 1
 }
 
 cmd_fence() {
@@ -285,10 +286,11 @@ cmd_fence() {
     STATE="$R/windows/$label"; LABEL=$label
     cp /proc/sys/kernel/random/boot_id "$STATE/boot-id" || die "cannot record the boot id"
     printf '%s\n' "$KIT" > "$STATE/kit" || die "cannot record the kit"
-    if [[ -n ${DSV41_AUTO:-} ]]; then touch "$STATE/auto" || die "cannot mark the window automatic"; fi
-    if [[ $GLM_RETURN == 1 ]]; then  # only a GLM return compares invocations
-        systemctl --user show b12x-flare-production.service -p InvocationID --value > "$STATE/glm-invocation-before"
-        [[ -n $(tr -d '[:space:]' < "$STATE/glm-invocation-before") ]] || die "no GLM invocation id"
+    # An automatic window records the watchdog reservation it was launched with (empty for a recovery start),
+    # so only that reservation can be refunded (refund_start).
+    if [[ -n ${DSV41_AUTO:-} ]]; then
+        [[ ${DSV41_START:-} =~ ^[0-9]*$ ]] || die "DSV41_START is not a start record"
+        printf '%s\n' "${DSV41_START:-}" > "$STATE/auto" || die "cannot mark the window automatic"
     fi
     systemctl --user stop dsv41-lil-deadline.timer 2>/dev/null || true
     systemd-run --user --collect --unit dsv41-lil-deadline --on-active="${secs}s" \
@@ -299,18 +301,11 @@ cmd_fence() {
         die "could not publish the window label"
     fi
     log "fence $label: dead-man restore armed for ${secs}s"
-    # From here on GLM is touched: every failure restores at once, still under this lock.
-    if ! fence_glm; then
-        log "fence failed; running the restore"
-        restore_locked fence-failed
-        exit 1
-    fi
-    if ! touch "$STATE/fenced"; then
+    if ! touch "$STATE/fenced"; then  # from here on every failure restores at once, still under this lock
         log "could not write the fenced marker; running the restore"
         restore_locked fence-marker-failed
         exit 1
     fi
-    log "GLM stopped on both ranks; healers disarmed"
 }
 
 not_kept() { [[ ! -e $STATE/keeping && ! -e $STATE/kept ]] || die "window $LABEL is kept (candidate serving); refusing $1"; }
@@ -328,7 +323,9 @@ cmd_download() {
                 --publisher-keys "$R/lil-publisher.json" --trust-store "$R/trust.toml")
     # stdout (the cache entry folder Flare prints) and the exit code go to their own files,
     # published atomically: a collected transient unit cannot tell success from "never ran".
-    [[ -z ${DSV41_AUTO:-} ]] || args+=(--offline)  # production restarts: only the prepared local core
+    # Every start resolves the prepared local core offline, manual ones too (TODO M-6): a candidate binary must
+    # never download into the shared store. DSV41_ONLINE=1 (exactly) allows the first download of a new revision.
+    [[ ${DSV41_ONLINE:-} == 1 && -z ${DSV41_AUTO:-} ]] || args+=(--offline)
     for rank in 0 1; do
         if [[ $rank == 1 ]]; then where=peer_probe; else where=here; fi
         "$where" rm -f "$STATE/download-$rank.rc" "$STATE/download-$rank.dir"
@@ -396,7 +393,7 @@ watchdog_argv() {  # RANK -> memwatch argv for that node (one element per line)
     printf '%s\n' /usr/bin/python3 "$STATE/memwatch.py" --rank-unit "dsv41-lil-r$1.service" \
         --out "$STATE/memory-$1.jsonl" --kill-gib "$KILL_MEMAVAIL_GIB" --abort-gib "$ABORT_MEMAVAIL_GIB" \
         --samples "$ABORT_SAMPLES" --arm-file "$STATE/rate-armed" --rate-mode "$RATE_MODE" \
-        --rate-floor-gib "$RATE_FLOOR_GIB" --rate-horizon-s "$RATE_HORIZON_S"
+        --rate-floor-gib "$RATE_FLOOR_GIB" --rate-horizon-s "$RATE_HORIZON_S" --max-bytes "$((MEMWATCH_MAX_MB << 20))"
     if [[ $1 == 0 ]]; then
         printf '%s\n' --worker "$WORKER" --worker-log "$STATE/memory-1.jsonl" \
             --lost-s "$TELEMETRY_LOST_S" --window "$SELF" --label "$LABEL"
@@ -411,11 +408,11 @@ cmd_start() {
     not_kept start
     [[ -e $STATE/fenced && ! -e $STATE/aborting ]] || die "not fenced, or the window is aborting"
     [[ $(cat "$STATE/kit" 2>/dev/null) == "$KIT" ]] || die "window $LABEL was opened by another kit; start it from that kit"
-    local core0 core1 out i ok=0 head="" worker=""
+    local core0 core1 out ok=0 head="" worker=""
     core0=$(core_of here 0); core1=$(core_of peer_probe 1)
     printf '%s\n' "$core0" > "$STATE/core-path-0"; printf '%s\n' "$core1" > "$STATE/core-path-1"
     release_cache 2>&1 | tee -a "$STATE/controller.log"
-    for i in $(seq 120); do
+    for _ in $(seq 120); do
         if head=$(memory_ok) && worker=$(peer_fn memory_ok); then ok=1; break; fi
         sleep 5
     done
@@ -442,7 +439,7 @@ cmd_start() {
         -p StandardOutput=append:"$STATE/memwatch-0.log" -p StandardError=append:"$STATE/memwatch-0.log" \
         "${w0[@]}" || die "head watchdog did not start"
     ok=0
-    for i in $(seq 30); do  # both watchdogs alive and the head sees fresh worker samples
+    for _ in $(seq 30); do  # both watchdogs alive and the head sees fresh worker samples
         if [[ $(unit_state here dsv41-lil-memwatch0.service) == active ]] \
             && [[ $(unit_state peer_probe dsv41-lil-memwatch1.service) == active ]] \
             && grep -q '"worker_fresh": true.*"breach": null' <<<"$(tail -n 1 "$STATE/memory-0.jsonl" 2>/dev/null)"; then
@@ -554,8 +551,7 @@ cmd_bench() {  # receipts carry no client traffic: the gate stays closed from st
 stop_candidate() {  # 0 only when the candidate is positively gone on both nodes
     systemctl --user stop dsv41-lil-r0.service 2>/dev/null || true
     peer_probe systemctl --user stop dsv41-lil-r1.service 2>/dev/null || true
-    local i
-    for i in $(seq 36); do
+    for _ in $(seq 36); do
         [[ $(procs here "$CANDIDATE") == none && $(procs peer_probe "$CANDIDATE") == none ]] \
             && stopped "$(unit_state here dsv41-lil-r0.service)" \
             && stopped "$(unit_state peer_probe dsv41-lil-r1.service)" && return 0
@@ -581,19 +577,6 @@ cmd_stop() {
     log "candidate stopped on both nodes"
 }
 
-glm_start() {  # start GLM through its own unit and let its own restart policy run; no reset-failed
-    systemctl --user start b12x-flare-production.service && return 0
-    log "GLM start reported failure; following its own restart policy"
-    local i s
-    for i in $(seq 120); do
-        s=$(unit_state here b12x-flare-production.service)
-        [[ $s == active ]] && return 0
-        [[ $s == failed || $s == inactive ]] && return 1  # no automatic restart pending
-        sleep 30
-    done
-    return 1
-}
-
 experiment_failed() {  # REASON: during an experiment, a failure-driven close starts the known-good recovery at once
     [[ -e $EXP && $1 =~ ^(abort|watchdog|fence)- && $1 != watchdog-recovery ]] || return 0
     log "experiment open and the candidate failed ($1): starting the recovery of the known-good arm"
@@ -601,15 +584,15 @@ experiment_failed() {  # REASON: during an experiment, a failure-driven close st
 }
 
 restore_locked() {  # REASON; the caller holds the lock and has bound the window
-    local reason=$1 problems=() after
+    local reason=$1 problems=()
     log "restore ($reason)"
     touch "$STATE/aborting" 2>/dev/null || true
     ingress_close || log "ATTENTION: the client gate did not close (continuing the restore)"
-    [[ -n ${DSV41_IN_WINDOW:-} ]] || systemctl --user stop dsv41-lil-window.service dsv41-lil-serve.service 2>/dev/null || true
+    [[ -n ${DSV41_IN_WINDOW:-} ]] || systemctl --user stop dsv41-lil-serve.service 2>/dev/null || true
     systemctl --user stop dsv41-lil-dl0.service 2>/dev/null || true
     peer_probe systemctl --user stop dsv41-lil-dl1.service 2>/dev/null || true
     if ! stop_candidate; then
-        log "RESTORE INCOMPLETE: candidate not confirmed gone on both nodes; GLM NOT started"
+        log "RESTORE INCOMPLETE: candidate not confirmed gone on both nodes"
         touch "$STATE/restore-incomplete"
         experiment_failed "$reason"
         exit 1
@@ -617,45 +600,22 @@ restore_locked() {  # REASON; the caller holds the lock and has bound the window
     systemctl --user stop dsv41-lil-memwatch0.service 2>/dev/null || true
     peer_probe systemctl --user stop dsv41-lil-memwatch1.service 2>/dev/null || true
     release_cache >> "$STATE/controller.log" 2>&1 || log "file cache release failed (continuing)"
-    if [[ $GLM_RETURN != 1 ]]; then  # owner decision: the cluster never loads GLM
-        systemctl --user stop dsv41-lil-deadline.timer 2>/dev/null || true
-        # Close only when the watchdogs and the timer are positively stopped on both nodes.
-        stopped "$(unit_state here dsv41-lil-memwatch0.service)" || problems+=("head watchdog still active")
-        stopped "$(unit_state peer_probe dsv41-lil-memwatch1.service)" || problems+=("worker watchdog not confirmed stopped")
-        stopped "$(unit_state here dsv41-lil-deadline.timer)" || problems+=("dead-man timer still active")
-        if (( ${#problems[@]} )); then
-            log "RESTORE INCOMPLETE: candidate stopped, but ${problems[*]}; window left open"
-            touch "$STATE/restore-incomplete"
-            experiment_failed "$reason"
-            exit 1
-        fi
-        rm -f "$STATE/fenced" "$LABEL_FILE" || { log "RESTORE INCOMPLETE: could not remove the window label"; exit 1; }
-        touch "$STATE/stopped"
-        [[ -n ${DSV41_IN_SUPERVISE:-} ]] || systemctl --user stop dsv41-lil-supervise.service 2>/dev/null || true
-        log "candidate stopped on both nodes; GLM not started (GLM_RETURN=0); window $LABEL closed ($reason)"
-        experiment_failed "$reason"
-        return 0
-    fi
-    if glm_start; then
-        systemctl --user start b12x-flare-tailscale.service || problems+=("proxy did not start")
-        systemctl --user start b12x-flare-production-watchdog.timer || problems+=("watchdog timer did not start")
-        glm_healthy || problems+=("GLM /health is not ok")
-    else
-        problems+=("GLM owner did not start; proxy and watchdog left stopped")
-    fi
-    systemctl --user show b12x-flare-production.service -p InvocationID --value > "$STATE/glm-invocation-after"
-    after=$(cat "$STATE/glm-invocation-after")
-    [[ -n $after && $after != "$(cat "$STATE/glm-invocation-before")" ]] || problems+=("GLM invocation did not change")
     systemctl --user stop dsv41-lil-deadline.timer 2>/dev/null || true
+    # Close only when the watchdogs and the timer are positively stopped on both nodes.
+    stopped "$(unit_state here dsv41-lil-memwatch0.service)" || problems+=("head watchdog still active")
+    stopped "$(unit_state peer_probe dsv41-lil-memwatch1.service)" || problems+=("worker watchdog not confirmed stopped")
+    stopped "$(unit_state here dsv41-lil-deadline.timer)" || problems+=("dead-man timer still active")
     if (( ${#problems[@]} )); then
-        log "RESTORE INCOMPLETE: ${problems[*]}"
+        log "RESTORE INCOMPLETE: candidate stopped, but ${problems[*]}; window left open"
         touch "$STATE/restore-incomplete"
+        experiment_failed "$reason"
         exit 1
     fi
     rm -f "$STATE/fenced" "$LABEL_FILE" || { log "RESTORE INCOMPLETE: could not remove the window label"; exit 1; }
-    touch "$STATE/restored"
+    touch "$STATE/stopped"
     [[ -n ${DSV41_IN_SUPERVISE:-} ]] || systemctl --user stop dsv41-lil-supervise.service 2>/dev/null || true
-    log "GLM T restored and healthy; healers re-armed; window $LABEL closed ($reason)"
+    log "candidate stopped on both nodes; window $LABEL closed ($reason)"
+    experiment_failed "$reason"
 }
 
 cmd_restore() {  # REASON [LABEL]
@@ -687,20 +647,6 @@ cmd_restore() {  # REASON [LABEL]
     restore_locked "$reason"
 }
 
-cmd_window() {  # the whole window; launched with systemd-run so a dropped ssh session cannot cut it
-    local step rc
-    export DSV41_IN_WINDOW=1
-    ( cmd_fence ) || { rc=$?; (( rc == 3 )) || experiment_failed abort-fence-failed; exit 1; }
-    need_window
-    for step in download wait-download start wait-ready identity smoke bench; do
-        if ! /bin/bash "$SELF" "$step"; then
-            /bin/bash "$SELF" abort "step-$step-failed" "$LABEL"
-            exit 1
-        fi
-    done
-    cmd_restore window-complete "$LABEL"
-}
-
 keep_blocked() {  # prints why keeping is not safe now; prints nothing when it is
     local u units
     if [[ -e $STATE/aborting ]]; then echo "the window is aborting"; return; fi
@@ -714,7 +660,6 @@ keep_blocked() {  # prints why keeping is not safe now; prints nothing when it i
     units=$(systemctl --user list-units --plain --no-legend --state=active,activating,deactivating 'dsv41-lil-abort-*') \
         || { echo "cannot list abort units"; return; }
     [[ -z $units ]] || { echo "an abort is queued"; return; }
-    glm_stopped || { echo "GLM T is not confirmed stopped"; return; }
     candidate_healthy || echo "candidate /health is not ok"
 }
 
@@ -725,7 +670,7 @@ candidate_status() {  # -> the /health JSON status, or "down" (transport or HTTP
 }
 candidate_healthy() { [[ $(candidate_status) == ok ]]; }
 
-cmd_keep() {  # the candidate stays serving: disarm the dead-man timer; GLM stays stopped
+cmd_keep() {  # the candidate stays serving: disarm the dead-man timer
     local why
     need_window
     lock_wait 60 || die "another controller command holds the lock"
@@ -747,7 +692,7 @@ cmd_keep() {  # the candidate stays serving: disarm the dead-man timer; GLM stay
     why=$(keep_blocked)
     [[ -z $why ]] || die "dead-man timer disarmed but not keeping: $why (the supervisor stops the candidate)"
     touch "$STATE/kept"
-    log "window $LABEL kept: candidate stays serving, GLM stays stopped, dead-man timer replaced by the health supervisor; 'window.sh restore' stops it"
+    log "window $LABEL kept: candidate stays serving, dead-man timer replaced by the health supervisor; 'window.sh restore' stops it"
 }
 
 worker_unit_state() {  # UNIT -> ActiveState on the worker, bounded in time; "unknown" on any failure
@@ -757,12 +702,15 @@ worker_unit_state() {  # UNIT -> ActiveState on the worker, bounded in time; "un
     echo "$out"
 }
 
-cmd_supervise() {  # LABEL; once keeping starts, restores GLM T when the candidate is down
+cmd_supervise() {  # LABEL; once keeping starts, stops the candidate when it is down
     local label=${1:-} cur rank_fails=0 health_fails=0 keep_fails=0 orphan_fails=0 s age h why
     [[ $label =~ ^lil-[0-9]{8}T[0-9]{6}Z$ ]] || die "supervise needs the window label"
     LABEL=$label; STATE="$R/windows/$label"
     export DSV41_IN_SUPERVISE=1  # restore then leaves this unit to exit by itself
     log "health supervisor up for $label (acts once the window is being kept)"
+    # A supervisor that starts on a kept window (watchdog or systemd restart) has no health history: the
+    # refund clock starts again.
+    if [[ -e $STATE/kept ]]; then touch "$STATE/unhealthy" 2>/dev/null || true; fi
     while :; do
         # Only a confirmed close (label gone or replaced) ends supervision; a failed read is retried.
         [[ -e $LABEL_FILE ]] || break
@@ -799,6 +747,7 @@ cmd_supervise() {  # LABEL; once keeping starts, restores GLM T when the candida
                 health_fails=0
             else
                 health_fails=$((health_fails + 1))
+                touch "$STATE/unhealthy" 2>/dev/null || true  # restarts the refund clock (refund_start)
                 log "supervisor: /health $h ($health_fails of $SUPERVISE_HEALTH_FAILS)"
             fi
             (( keep_fails < 2 )) || why="keep interrupted after the dead-man timer was disarmed"
@@ -806,7 +755,7 @@ cmd_supervise() {  # LABEL; once keeping starts, restores GLM T when the candida
             (( health_fails < SUPERVISE_HEALTH_FAILS )) || why="/health failing for $health_fails checks"
         fi
         if [[ -n $why ]]; then
-            log "SUPERVISE: candidate down ($why); stopping it$( [[ $GLM_RETURN == 1 ]] && echo " and restoring GLM T")"
+            log "SUPERVISE: candidate down ($why); stopping it"
             /bin/bash "$SELF" abort "candidate-down" "$label" || log "SUPERVISE: restore did not complete; a person must look"
             exit 0  # never loop on a failed restore
         fi
@@ -879,8 +828,7 @@ EOF
 cmd_units() { timer_unit; echo; service_unit; }
 
 wait_check_done() {  # wait for a running watchdog check (never kill one), with systemd's stop margin
-    local i
-    for i in $(seq $(( (WATCHDOG_TIMEOUT_S + 120) / 5 ))); do
+    for _ in $(seq $(( (WATCHDOG_TIMEOUT_S + 120) / 5 ))); do
         stopped "$(unit_state here dsv41-watchdog.service)" && return 0
         sleep 5
     done
@@ -961,21 +909,47 @@ wd_note() {  # watchdog log line, written only when it differs from the previous
     printf '%s\n' "$line" > "$f" 2>/dev/null || true
     printf '[%s] %s\n' "$(date -u +%FT%TZ)" "$line" >> "$R/windows/watchdog.log" 2>/dev/null || true
     printf 'watchdog: %s\n' "$line" >&2 || true
+    attention_note "watchdog: $line"
 }
 
 auto_starts() {  # starts recorded in the last AUTO_START_WINDOW_S; future and malformed lines count too
     local ledger="$R/windows/auto-starts" now
     now=$(date +%s) && [[ $now =~ ^[0-9]+$ ]] || return 1
     [[ -e $ledger ]] || : > "$ledger" || return 1
-    awk -v now="$now" -v w="$AUTO_START_WINDOW_S" \
-        '!/^[0-9]+$/ {c++; next} $1 + 0 > now - w {c++} END {print c + 0}' "$ledger"
+    # Plain timestamps only, the format every staged kit reads: a refund removes its line (refund_start).
+    awk -v now="$now" -v w="$AUTO_START_WINDOW_S" '!/^[0-9]+$/ {c++; next} $1 + 0 > now - w {c++} END {print c + 0}' "$ledger"
 }
 
-reserve_start() {  # record a start before it is launched; fails closed (a failed launch still counts)
+refund_start() {  # the bound window, kept with no failed health check for AUTO_START_REFUND_S, gives its start back (TODO P0-6)
+    local ledger="$R/windows/auto-starts" ts kept bad now
+    [[ -e $STATE/auto && -e $STATE/kept && ! -e $STATE/refunded ]] || return 0
+    ts=$(cat "$STATE/auto") || return 1
+    [[ -n $ts ]] || return 0  # a recovery or older-kit start holds no watchdog reservation
+    [[ $ts =~ ^[0-9]+$ ]] || return 1
+    kept=$(stat -c %Y "$STATE/kept") && now=$(date +%s) || return 1
+    bad=0  # the supervisor's last failed health check, or its last restart
+    if [[ -e $STATE/unhealthy ]]; then bad=$(stat -c %Y "$STATE/unhealthy") || return 1; fi
+    [[ $kept =~ ^[0-9]+$ && $bad =~ ^[0-9]+$ && $now =~ ^[0-9]+$ ]] || return 1
+    (( now - kept >= AUTO_START_REFUND_S && now - bad >= AUTO_START_REFUND_S )) || return 0
+    candidate_healthy || return 0
+    # Exactly this window's reservation, once: the audit file says whether it already went (a retry after a
+    # failure below finds it there). Legacy kits keep reading the ledger, which holds only plain timestamps.
+    if ! grep -qx "$ts" "$ledger.refunded" 2>/dev/null; then
+        if [[ -e $ledger ]]; then
+            awk -v ts="$ts" '!done && $0 == ts {done = 1; next} {print}' "$ledger" > "$ledger.tmp" \
+                && mv "$ledger.tmp" "$ledger" || return 1
+        fi
+        append_line "$ledger.refunded" "$ts" || return 1
+    fi
+    touch "$STATE/refunded" || return 1
+    wd_note "window $LABEL kept and healthy for $(( (now - kept) / 60 )) min: its automatic start no longer counts"
+}
+
+reserve_start() {  # record a start before it is launched and print its record; fails closed (a failed launch still counts)
     local ledger="$R/windows/auto-starts" now
     now=$(date +%s) && [[ $now =~ ^[0-9]+$ ]] || return 1
     # Repair a last line without its newline, so two starts never merge into one malformed line.
-    append_line "$ledger" "$now"
+    append_line "$ledger" "$now" && echo "$now"
 }
 
 append_line() {  # FILE TEXT: append one line, first repairing a last line that lacks its newline
@@ -1044,18 +1018,24 @@ start_facts() {  # prints why a start must wait; nothing when both nodes pass (f
 }
 
 cmd_watchdog() {  # timer-driven and short; it never stops serving itself (only the client gate), and returns 0
-    local n why tries
+    local n why tries sup problems ts
     mkdir -p "$R/windows"
     if [[ -e $INHIBIT ]]; then wd_note "automatic starts are off for this boot (window.sh night)"; return 0; fi
+    # An unreadable unit state counts as present (fail closed), but a person is told (TODO M-5).
+    if [[ $(unit_state here dsv41-lil-serve.service) == unknown ]]; then
+        wd_note "ATTENTION: the state of dsv41-lil-serve.service cannot be read (systemd); waiting"; return 0
+    fi
     if present dsv41-lil-serve.service; then wd_note "a serve is running"; return 0; fi
+    if ! systemctl --user list-units --plain --no-legend 'dsv41-lil-abort-*' >/dev/null 2>&1; then
+        wd_note "ATTENTION: the close units cannot be listed (systemd); waiting"; return 0
+    fi
     if closing; then wd_note "a close is running"; return 0; fi
     lock_free || { wd_note "a controller command holds the lock"; return 0; }
     # Nothing is decided without the worker: a restore that cannot reach it would end incomplete.
     peer systemctl --user show-environment >/dev/null 2>&1 || { wd_note "worker unreachable; waiting"; return 0; }
     if bind_window; then
         if [[ -e $STATE/restore-incomplete ]]; then
-            # GLM is never started, so a retry only stops and confirms; bounded per window and
-            # counted by the close itself, under the lock.
+            # A retry only stops and confirms; bounded per window and counted by the close itself, under the lock.
             if ! tries=$(close_retries) || (( tries >= AUTO_CLOSE_RETRIES )); then
                 wd_note "ATTENTION: window $LABEL is still not closed after ${tries:-?} retries; a person must look"
                 return 0
@@ -1071,9 +1051,17 @@ cmd_watchdog() {  # timer-driven and short; it never stops serving itself (only 
             unknown) wd_note "ATTENTION: cannot tell when window $LABEL was opened; leaving it"; return 0 ;;
         esac
         if [[ -e $STATE/kept ]]; then
-            if present dsv41-lil-supervise.service; then
+            sup=$(unit_state here dsv41-lil-supervise.service)
+            if [[ $sup == unknown ]]; then
+                wd_note "ATTENTION: the state of the supervisor of $LABEL cannot be read (systemd); waiting"; return 0
+            fi
+            if ! stopped "$sup"; then
                 ingress_sync || true  # the gate follows the window: open for the known-good arm only
-                wd_note "kept and supervised: $LABEL; client gate $(unit_state here dsv41-ingress.socket)"
+                # Best-effort upkeep after the gate, reported in the one line of this check.
+                problems=""
+                if [[ $sup == active ]]; then refund_start || problems+="; ATTENTION: could not refund the automatic start"; fi
+                cap_logs || problems+="; ATTENTION: could not cap the logs"
+                wd_note "kept and supervised: $LABEL; client gate $(unit_state here dsv41-ingress.socket)$problems"
                 return 0
             fi
             # The supervisor's own thresholds decide health; the watchdog never judges a kept window.
@@ -1099,11 +1087,156 @@ cmd_watchdog() {  # timer-driven and short; it never stops serving itself (only 
         wd_note "ATTENTION: $n automatic starts in the last $((AUTO_START_WINDOW_S / 3600)) h; waiting until the oldest leaves that period"
         return 0
     fi
-    reserve_start || { wd_note "ATTENTION: could not record a start; not starting"; return 0; }
-    if ! systemd-run --user --collect --unit dsv41-lil-serve /bin/bash "$SELF" serve --auto; then
+    ts=$(reserve_start) || { wd_note "ATTENTION: could not record a start; not starting"; return 0; }
+    if ! systemd-run --user --collect --unit dsv41-lil-serve --setenv=DSV41_START="$ts" /bin/bash "$SELF" serve --auto; then
         wd_note "ATTENTION: could not launch serve --auto (the start still counts)"; return 0
     fi
     wd_note "no open window: started serve --auto (automatic start $((n + 1)) of $AUTO_STARTS_MAX in $((AUTO_START_WINDOW_S / 3600)) h)"
+}
+
+store_node() {  # runs on each node: the shared store's manifest, one line per item
+    set -euo pipefail
+    local f v d list
+    for f in trust.toml config.toml lil-publisher.json; do  # every probe is its own checked assignment
+        if [[ -e $R/$f ]]; then v=$(sha256sum "$R/$f"); printf '%s %s\n' "$f" "${v%% *}"; else printf '%s absent\n' "$f"; fi
+    done
+    # Every directory, file and link under cores/ and hf/ by name, type, size and time (no content hashing:
+    # 192 GiB). Flare may create an empty cache directory; that shows here too.
+    for d in cores hf; do
+        list=$(cd "$R/$d" && find . -printf '%y %P %s %T@ %l\n' | LC_ALL=C sort)
+        v=$(sha256sum <<<"$list")
+        printf '%s %s entries %s\n' "$d" "${v%% *}" "$(grep -c . <<<"$list")"
+    done
+}
+
+store_manifest() {  # both nodes' manifests, prefixed with the node
+    local head worker
+    head=$(local_fn store_node) && worker=$(peer_fn store_node) || return 1
+    awk '{print "head " $0}' <<<"$head"; awk '{print "worker " $0}' <<<"$worker"
+}
+
+cmd_store() {  # [check FILE]
+    local now
+    case ${1:-} in
+        '') store_manifest || die "store manifest unavailable" ;;
+        check) [[ -s ${2:-} ]] || die "store check takes an earlier manifest file"
+               now=$(store_manifest) || die "store manifest unavailable"
+               if diff <(cat "$2") <(printf '%s\n' "$now"); then log "store unchanged since $2"
+               else die "the shared store changed since $2 (lines above: < then, > now)"; fi ;;
+        *) die "store takes no argument, or check FILE" ;;
+    esac
+}
+
+cmd_probe() {  # serving stopped: both ranks resolve their cores offline with this kit's binary; the store must not change
+    local before after rank where out failed=()
+    mkdir -p "$R/windows"
+    lock_wait 60 || die "another controller command holds the window lock"
+    [[ ! -s $LABEL_FILE ]] || die "window $(cat "$LABEL_FILE") is open; probe only while serving is stopped"
+    ! present dsv41-lil-serve.service || die "a serve is queued or running"
+    [[ $(flare_procs here) == none && $(flare_procs peer_probe) == none ]] || die "a flare process runs on a node"
+    echo "$FLARE_EXE_SHA256  $BIN" | sha256sum -c --quiet - || die "this kit's binary is not installed here (window.sh install)"
+    [[ $(peer sha256sum "$BIN" | cut -d' ' -f1) == "$FLARE_EXE_SHA256" ]] || die "this kit's binary is not installed on the worker"
+    before=$(store_manifest) || die "store manifest unavailable"
+    for rank in 0 1; do  # a failed rank is reported after the store comparison, which runs regardless
+        if [[ $rank == 1 ]]; then where=peer; else where=here; fi
+        if out=$("$where" "$BIN" download "$REPO" --config "$R/config.toml" --revision "$REVISION" --offline \
+            --tensor-parallel "$TENSOR_PARALLEL" --core-cache "$R/cores" --cache-dir "$R/hf" \
+            --publisher-keys "$R/lil-publisher.json" --trust-store "$R/trust.toml" --rank "$rank" 2>&1); then
+            log "probe rank $rank: $(tail -n 1 <<<"$out")"
+        else
+            failed+=("rank $rank did not resolve offline with $BIN: $(tail -n 3 <<<"$out")")
+        fi
+    done
+    after=$(store_manifest) || die "store manifest unavailable after the resolve"
+    if [[ $before != "$after" ]]; then
+        diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") || true
+        die "the offline resolve with $BIN changed the shared store${failed:+ (and ${failed[*]})}"
+    fi
+    (( ${#failed[@]} == 0 )) || die "${failed[*]} (the shared store is unchanged)"
+    log "probe: both ranks resolved offline with $BIN; the shared store is unchanged"
+}
+
+cap_log() {  # FILE: copy a log past LOG_CAP_MB to FILE.1 and empty it in place (node side, best effort)
+    local f=$1 size
+    size=$(stat -c %s "$f" 2>/dev/null) || return 0
+    (( size > LOG_CAP_MB << 20 )) || return 0
+    # The writers append (systemd append:, O_APPEND), so after the truncate they continue at the new end;
+    # only lines written between the copy and the truncate are lost.
+    cp -f "$f" "$f.1" && truncate -s 0 "$f"
+}
+
+cap_logs() {  # the bound window's rank, watchdog and controller logs on both nodes (TODO P0-7)
+    local f rc=0
+    for f in rank-0.log memwatch-0.log controller.log; do cap_log "$STATE/$f" || rc=1; done
+    # Bounded: a worker whose disk stalls must not hold the watchdog (ssh keepalives only prove the link).
+    # shellcheck disable=SC2016  # expanded by the worker's shell
+    peer_timeout 60 /bin/bash -c 'for f in "$2/rank-1.log" "$2/memwatch-1.log"; do
+        s=$(stat -c %s "$f" 2>/dev/null) || continue
+        if [ "$s" -gt "$(( $1 << 20 ))" ]; then cp -f "$f" "$f.1" && truncate -s 0 "$f" || exit 1; fi
+    done' _ "$LOG_CAP_MB" "$STATE" || rc=1
+    return "$rc"
+}
+
+prune_node() {  # runs on each node: closed windows older than PRUNE_DAYS lose their logs; receipts stay
+    # PRUNE_CUR is the open window the head names (the worker has no windows/current), never pruned.
+    set -euo pipefail
+    local d n=0 rc=0 py=${DSV41_PY:-/usr/bin/python3} list
+    list=$(mktemp)
+    # shellcheck disable=SC2064  # the path is fixed now
+    trap "rm -f '$list'" RETURN
+    find "$R/windows" -mindepth 1 -maxdepth 1 -type d -name 'lil-*' -mtime "+$PRUNE_DAYS" -print0 > "$list"
+    while IFS= read -r -d '' d; do
+        # Only a whole window folder of this tree: a name with a newline cannot split into other paths.
+        [[ ${d%/*} == "$R/windows" && ${d##*/} =~ ^lil-[0-9]{8}T[0-9]{6}Z$ ]] || continue
+        [[ ${d##*/} != "${PRUNE_CUR:-}" && ! -e $d/pruned ]] || continue
+        if compgen -G "$d/memory-*.jsonl*" >/dev/null \
+            && ! "$py" -c 'import json, sys; json.load(open(sys.argv[1]))' "$d/memory-summary.json" 2>/dev/null; then
+            # The summary first: a window whose summary fails keeps its telemetry.
+            if ! "$py" "$R/windows/.memwatch_report.py" --json "$d" > "$d/.memory-summary.tmp" \
+                || ! "$py" -c 'import json, sys; json.load(open(sys.argv[1]))' "$d/.memory-summary.tmp"; then
+                printf '%s: no memory summary for %s; left as it is\n' "$(hostname)" "${d##*/}" >&2
+                rc=1; continue
+            fi
+            mv "$d/.memory-summary.tmp" "$d/memory-summary.json"
+        fi
+        rm -f "$d"/rank-*.log "$d"/rank-*.log.1 "$d"/memory-*.jsonl "$d"/memory-*.jsonl.1 "$d"/memwatch-*.log \
+            "$d"/memwatch-*.log.1 "$d"/memwatch.py "$d"/download-*.log
+        touch "$d/pruned"
+        n=$((n + 1))
+    done < "$list"
+    printf '%s: %s window(s) pruned\n' "$(hostname)" "$n"
+    return "$rc"
+}
+
+cmd_prune() {  # DAYS: on both nodes, the logs of closed windows older than DAYS (receipts and a memory summary stay)
+    local days=${1:-} cur=""
+    { [[ $days =~ ^[0-9]+$ ]] && (( days >= 7 )); } || die "prune takes a number of days, 7 or more"
+    mkdir -p "$R/windows"
+    lock_wait 60 || die "another controller command holds the window lock"  # no window opens meanwhile
+    install -m 0644 "$KIT/memwatch_report.py" "$R/windows/.memwatch_report.py" || die "cannot stage the report"
+    # shellcheck disable=SC2016  # expanded by the worker's shell
+    peer_in /bin/bash -c 'cat > "$1.tmp" && mv "$1.tmp" "$1"' _ "$R/windows/.memwatch_report.py" \
+        < "$KIT/memwatch_report.py" || die "cannot stage the report on the worker"
+    if [[ -e $LABEL_FILE ]]; then cur=$(cat "$LABEL_FILE") || die "cannot read the open window"; fi
+    [[ -z $cur || $cur =~ ^lil-[0-9]{8}T[0-9]{6}Z$ ]] || die "the open window label is unreadable"
+    PRUNE_DAYS=$days PRUNE_CUR=$cur local_fn prune_node || die "prune failed on the head"
+    { printf 'PRUNE_DAYS=%s\nPRUNE_CUR=%s\n' "$days" "$cur"; fn_script prune_node; } \
+        | "${SSH_IN[@]}" "$WORKER" bash -s || die "prune failed on the worker"
+}
+
+cmd_attention() {  # [ack]: the lines a person must read, or acknowledge them all (TODO P0-6)
+    case ${1:-} in
+        '') if [[ -s $ATTN ]]; then cat "$ATTN"; else echo "nothing needs attention"; fi ;;
+        ack) mkdir -p "$R/production" || die "cannot create $R/production"
+             [[ -s $ATTN ]] || { echo "nothing to acknowledge"; return 0; }
+             # Under the writers' lock: archived, then emptied, with no line written in between.
+             ( exec 4>>"$ATTN.lock" && flock -w 10 4 && cat "$ATTN" >> "$ATTN.acked" && : > "$ATTN" ) \
+                 || die "could not acknowledge; nothing was removed"
+             # A fault the watchdog still sees is reported again at its next check, not hidden by the ack.
+             rm -f "$R/windows/watchdog.last"
+             echo "acknowledged (kept in $ATTN.acked)" ;;
+        *) die "attention takes no argument or ack" ;;
+    esac
 }
 
 # --- Client gate, night stop and core inspection (TODO P0-4, P0-2) ------------------------------
@@ -1213,8 +1346,8 @@ cmd_night() {  # planned stop (power-off): no automatic start until the next boo
     # A subshell, like every other caller: the restore's window lock (fd 9) must not outlive it, or a close
     # or dead-man restore waiting for that lock could never finish while night waits for it below.
     ( cmd_restore night ) || die "the night restore failed"
-    local i busy
-    for i in $(seq 12); do  # bounded: a close or dead-man restore that already fired may still be ending
+    local busy
+    for _ in $(seq 12); do  # bounded: a close or dead-man restore that already fired may still be ending
         busy=$(night_busy) || busy="the unit state could not be read"
         [[ -n $busy ]] || break
         sleep 5
@@ -1226,7 +1359,7 @@ cmd_night() {  # planned stop (power-off): no automatic start until the next boo
 
 night_busy() {  # prints what still runs or is queued after the night restore; nothing when all is quiet
     local u jobs
-    for u in dsv41-lil-serve.service dsv41-lil-window.service dsv41-lil-deadline.service; do
+    for u in dsv41-lil-serve.service dsv41-lil-deadline.service; do
         present "$u" && { echo "$u is still running or queued"; return; }
     done
     if closing; then echo "a close (dsv41-lil-abort-*) is still running"; return; fi
@@ -1315,6 +1448,7 @@ watchdog_unit_kit() {  # -> the kit the installed production watchdog unit runs,
 rc_note() {  # recovery log line (journal and $R/windows/recovery.log)
     printf '[%s] recover: %s\n' "$(date -u +%FT%TZ)" "$*" >> "$R/windows/recovery.log" 2>/dev/null || true
     printf 'recover: %s\n' "$*" >&2 || true
+    attention_note "recover: $*"
 }
 
 recovery_timer() {  # CALENDAR (UTC, systemd syntax) -> the deadline timer: one calendar time, nothing else
@@ -1334,6 +1468,9 @@ EOF
 }
 
 recovery_service() {  # KIT -> the recovery unit: retries itself on failure; a reboot mid-experiment runs it
+    # Type=oneshot: SIGTERM, SIGINT, SIGHUP and SIGPIPE are failures, not clean exits, so Restart=on-failure
+    # also restarts a recovery killed by a signal (only `systemctl stop` ends it). Never add
+    # RestartForceExitStatus=: systemd 255 refuses to load a oneshot unit that sets it (TODO P0-1b).
     cat <<EOF
 [Unit]
 Description=DeepSeek recovery transaction (known-good kit $1)
@@ -1456,6 +1593,8 @@ cmd_experiment_status() {
     if [[ -e $EXP ]]; then echo "experiment open:"; sed 's/^/  /' "$EXP"; else echo "no experiment open"; fi
     echo "recovery timer: $(unit_state here dsv41-recovery.timer), service: $(unit_state here dsv41-recovery.service)"
     echo "known-good: $(kg_get kit) (armed $(kg_get armed)); production armed with: $(armed_kit || echo none)"
+    echo "automatic starts: $(auto_starts || echo '?') of $AUTO_STARTS_MAX used in the last $((AUTO_START_WINDOW_S / 3600)) h"
+    echo "attention: $( [[ -e $ATTN ]] || { echo 0; exit; }; awk 'END {print NR}' "$ATTN" 2>/dev/null || echo '?') unacknowledged line(s) (window.sh attention)"
     tail -n 5 "$R/windows/recovery.log" 2>/dev/null || true
 }
 
@@ -1591,7 +1730,6 @@ cmd_recover() {  # exit 0: done, or a person must look; non-zero: systemd runs i
 case "${1:-}" in
     install) cmd_install ;;
     preflight) cmd_preflight ;;
-    window) cmd_window ;;
     serve) shift; cmd_serve "$@" ;;
     arm) cmd_arm ;;
     disarm) cmd_disarm ;;
@@ -1603,6 +1741,10 @@ case "${1:-}" in
     night) cmd_night ;;
     resume) cmd_resume ;;
     inspect) shift; cmd_inspect "$@" ;;
+    attention) cmd_attention "${2:-}" ;;
+    prune) cmd_prune "${2:-}" ;;
+    store) shift; cmd_store "$@" ;;
+    probe) cmd_probe ;;
     close) cmd_close "${2:-}" "${3:-}" ;;
     keep) cmd_keep ;;
     supervise) cmd_supervise "${2:-}" ;;
@@ -1618,5 +1760,5 @@ case "${1:-}" in
     restore) cmd_restore manual ;;
     abort) log "ABORT: ${2:-unspecified}"; cmd_restore "abort-${2:-unspecified}" "${3:-}" ;;
     render) shift; render "$@" ;;
-    *) echo "usage: window.sh {install|preflight|window|serve [--auto]|arm|disarm|watchdog|units|experiment begin [DURATION]|end|adopt|status|recover|close REASON LABEL|ingress open|close|status|night|resume|inspect OUTDIR CORE0 CORE1|keep|supervise LABEL|fence [SECS]|download|wait-download|start|wait-ready|identity|smoke|bench|stop|restore|abort REASON [LABEL]|render RANK CORE}" >&2; exit 2 ;;
+    *) echo "usage: window.sh {install|preflight|serve [--auto]|arm|disarm|watchdog|units|experiment begin [DURATION]|end|adopt|status|recover|close REASON LABEL|ingress open|close|status|night|resume|inspect OUTDIR CORE0 CORE1|attention [ack]|prune DAYS|store [check FILE]|probe|keep|supervise LABEL|fence [SECS]|download|wait-download|start|wait-ready|identity|smoke|bench|stop|restore|abort REASON [LABEL]|render RANK CORE}" >&2; exit 2 ;;
 esac

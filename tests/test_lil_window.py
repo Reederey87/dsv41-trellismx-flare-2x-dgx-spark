@@ -41,9 +41,9 @@ def render(*args: str) -> subprocess.CompletedProcess:
                           text=True)
 
 
-def test_conf_is_isolated_from_glm_and_user_config():
+def test_conf_is_isolated_from_other_trees_and_user_config():
     c = conf()
-    assert c["R"] != c["GLM_ROOT"] and not c["R"].startswith(c["GLM_ROOT"] + "/")
+    assert c["R"] == "/home/nvidia/dsv41-flare"
     assert c["API_PORT"] != "8001" and c["RENDEZVOUS_PORT"] != "29800"
     assert c["BIN"].startswith(c["R"] + "/bin/flare-0.7.11/")
     assert "/v0.7.11/" in c["FLARE_URL"] and len(c["FLARE_TGZ_SHA256"]) == 64
@@ -188,7 +188,7 @@ def test_conf_memory_and_supervisor_limits():
     c = conf()
     assert 5 <= float(c["KILL_MEMAVAIL_GIB"]) < float(c["ABORT_MEMAVAIL_GIB"])
     assert int(c["DISK_NEED_GB"]) >= 2 * 191
-    assert c["GLM_RETURN"] == "0"  # owner decision 2026-12-26: never load GLM
+    assert "GLM_RETURN" not in c and "GLM_ROOT" not in c  # owner decision 2026-12-26: never load GLM (TODO M-1a)
     assert int(c["SUPERVISE_RANK_FAILS"]) >= 2 and int(c["SUPERVISE_HEALTH_FAILS"]) > int(c["SUPERVISE_RANK_FAILS"])
     usage = subprocess.run(["bash", str(WINDOW / "window.sh"), "no-such-command"], check=False,
                            capture_output=True, text=True).stderr
@@ -282,11 +282,12 @@ def test_reserve_start_repairs_an_unterminated_line(tmp_path):
     now = int(time.time())
     (tmp_path / "windows").mkdir()
     (tmp_path / "windows" / "auto-starts").write_text(f"{now - 10}")  # no newline
-    r = ledger_fn(tmp_path, "reserve_start && auto_starts")
+    r = ledger_fn(tmp_path, "reserve_start >/dev/null && auto_starts")
     assert r.returncode == 0 and r.stdout.strip() == "2"
     assert (tmp_path / "windows" / "auto-starts").read_text().count("\n") == 2
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root writes through file modes")
 def test_reserve_start_fails_closed_on_an_unwritable_ledger(tmp_path):
     (tmp_path / "windows").mkdir()
     ledger = tmp_path / "windows" / "auto-starts"

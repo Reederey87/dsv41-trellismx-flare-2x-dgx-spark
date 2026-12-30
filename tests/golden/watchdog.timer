@@ -1,0 +1,11 @@
+[Unit]
+Description=DeepSeek production watchdog: start at boot and after a failure
+
+[Timer]
+OnStartupSec=180s
+OnUnitInactiveSec=120s
+AccuracySec=5s
+Unit=dsv41-watchdog.service
+
+[Install]
+WantedBy=timers.target

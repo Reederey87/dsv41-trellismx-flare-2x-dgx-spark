@@ -20,5 +20,5 @@ TMP=$("${SSH[@]}" "set -e; mkdir -p '$R/kit'; test ! -e '$DEST' || { echo 'alrea
 git -C "$ROOT" archive "$COMMIT" windows/lil-gb10 | "${SSH[@]}" "tar -x -C '$TMP' --strip-components=2"
 scp -q -o BatchMode=yes "$TOKENIZER" "$HEAD_HOST:$TMP/tokenizer.json"
 "${SSH[@]}" "set -e; cd '$TMP'; echo '$WANT  tokenizer.json' | sha256sum -c --quiet -
-    for f in window.sh window.conf memwatch.py release_cache.py smoke.py bench.py spec_metrics.py; do test -s \"\$f\"; done
+    for f in window.sh window.conf memwatch.py memwatch_report.py release_cache.py smoke.py bench.py spec_metrics.py; do test -s \"\$f\"; done
     echo '$COMMIT' > COMMIT; chmod 0755 '$TMP'; mv -T '$TMP' '$DEST'; echo 'staged $DEST'"

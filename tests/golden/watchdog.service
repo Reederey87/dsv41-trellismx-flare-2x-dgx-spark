@@ -1,0 +1,7 @@
+[Unit]
+Description=DeepSeek production watchdog check (kit /home/nvidia/dsv41-flare/kit/0123456789ab)
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /home/nvidia/dsv41-flare/kit/0123456789ab/window.sh watchdog
+TimeoutStartSec=600s
