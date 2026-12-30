@@ -81,18 +81,19 @@ log() {  # best effort: a full disk must never stop an abort
 }
 attention_note() {  # TEXT: kept for a person when it asks for one; best effort, a repeat of the last line is skipped
     [[ $1 == *ATTENTION* || $1 == *"a person must look"* ]] || return 0
-    local last=""
-    if [[ -s $ATTN ]]; then last=$(tail -n 1 "$ATTN" 2>/dev/null | sed 's/^\[[^]]*\] //') || last=""; fi
-    [[ $last == "$1" ]] && return 0
-    # Under a short lock that `attention ack` also takes, so no line lands between its copy and its emptying.
-    ( mkdir -p "${ATTN%/*}" && exec 4>>"$ATTN.lock" && flock -w 2 4 \
-        && printf '[%s] %s\n' "$(date -u +%FT%TZ)" "$1" >> "$ATTN" ) 2>/dev/null || true
+    # Under a short lock that `attention ack` also takes, so no line lands between its copy and its emptying,
+    # and the repeat check reads what ack left.
+    ( mkdir -p "${ATTN%/*}" && exec 4>>"$ATTN.lock" && flock -w 2 4 || exit 0
+      last=""
+      if [[ -s $ATTN ]]; then last=$(tail -n 1 "$ATTN" | sed 's/^\[[^]]*\] //') || last=""; fi
+      [[ $last == "$1" ]] || printf '[%s] %s\n' "$(date -u +%FT%TZ)" "$1" >> "$ATTN" ) 2>/dev/null || true
 }
 die() { log "FAIL: $*"; exit 1; }
 refuse() { log "REFUSED: $*"; exit 3; }  # a start refused before it touched anything
 here() { "$@"; }
 peer() { "${SSH_IN[@]}" -n "$WORKER" "$(printf '%q ' "$@")"; }
 peer_in() { "${SSH_IN[@]}" "$WORKER" "$(printf '%q ' "$@")"; }  # forwards stdin
+peer_timeout() { local s=$1; shift; timeout "$s" "${SSH_IN[@]}" -n "$WORKER" "$(printf '%q ' "$@")"; }  # SECS CMD...
 peer_probe() {  # peer, retried on ssh transport failure (255) only
     local rc
     for _ in 1 2 3; do
@@ -923,7 +924,8 @@ refund_start() {  # the bound window, kept with no failed health check for AUTO_
     [[ -n $ts ]] || return 0  # a recovery or older-kit start holds no watchdog reservation
     [[ $ts =~ ^[0-9]+$ ]] || return 1
     kept=$(stat -c %Y "$STATE/kept") && now=$(date +%s) || return 1
-    bad=$(stat -c %Y "$STATE/unhealthy" 2>/dev/null) || bad=0  # the supervisor's last failed health check
+    bad=0  # the supervisor's last failed health check, or its last restart
+    if [[ -e $STATE/unhealthy ]]; then bad=$(stat -c %Y "$STATE/unhealthy") || return 1; fi
     [[ $kept =~ ^[0-9]+$ && $bad =~ ^[0-9]+$ && $now =~ ^[0-9]+$ ]] || return 1
     (( now - kept >= AUTO_START_REFUND_S && now - bad >= AUTO_START_REFUND_S )) || return 0
     candidate_healthy || return 0
@@ -1059,7 +1061,9 @@ cmd_watchdog() {  # timer-driven and short; it never stops serving itself (only 
                 wd_note "kept and supervised: $LABEL; client gate $(unit_state here dsv41-ingress.socket)$problems"
                 return 0
             fi
-            # The supervisor's own thresholds decide health; the watchdog never judges a kept window.
+            # The supervisor's own thresholds decide health; the watchdog never judges a kept window. While
+            # it was down nobody checked health, so the refund clock starts again.
+            touch "$STATE/unhealthy" 2>/dev/null || true
             if systemd-run --user --collect --unit dsv41-lil-supervise -p Restart=on-failure -p RestartSec=10 \
                 /bin/bash "$SELF" supervise "$LABEL"; then
                 wd_note "supervisor of $LABEL was down; restarted it"
@@ -1165,7 +1169,7 @@ cap_logs() {  # the bound window's rank, watchdog and controller logs on both no
     for f in rank-0.log memwatch-0.log controller.log; do cap_log "$STATE/$f" || rc=1; done
     # Bounded: a worker whose disk stalls must not hold the watchdog (ssh keepalives only prove the link).
     # shellcheck disable=SC2016  # expanded by the worker's shell
-    timeout 60 "${SSH_IN[@]}" -n "$WORKER" /bin/bash -c 'for f in "$2/rank-1.log" "$2/memwatch-1.log"; do
+    peer_timeout 60 /bin/bash -c 'for f in "$2/rank-1.log" "$2/memwatch-1.log"; do
         s=$(stat -c %s "$f" 2>/dev/null) || continue
         if [ "$s" -gt "$(( $1 << 20 ))" ]; then cp -f "$f" "$f.1" && truncate -s 0 "$f" || exit 1; fi
     done' _ "$LOG_CAP_MB" "$STATE" || rc=1
@@ -1178,8 +1182,11 @@ prune_node() {  # runs on each node: closed windows older than PRUNE_DAYS lose t
     local d n=0 rc=0 py=${DSV41_PY:-/usr/bin/python3} list
     list=$(find "$R/windows" -mindepth 1 -maxdepth 1 -type d -name 'lil-*' -mtime "+$PRUNE_DAYS" -print)
     while IFS= read -r d; do
-        [[ -n $d && ${d##*/} != "${PRUNE_CUR:-}" && ! -e $d/pruned ]] || continue
-        if compgen -G "$d/memory-*.jsonl*" >/dev/null && [[ ! -s $d/memory-summary.json ]]; then
+        # Only a whole window folder of this tree: a name with a newline cannot split into other paths.
+        [[ ${d%/*} == "$R/windows" && ${d##*/} =~ ^lil-[0-9]{8}T[0-9]{6}Z$ ]] || continue
+        [[ ${d##*/} != "${PRUNE_CUR:-}" && ! -e $d/pruned ]] || continue
+        if compgen -G "$d/memory-*.jsonl*" >/dev/null \
+            && ! "$py" -c 'import json, sys; json.load(open(sys.argv[1]))' "$d/memory-summary.json" 2>/dev/null; then
             # The summary first: a window whose summary fails keeps its telemetry.
             if ! "$py" "$R/windows/.memwatch_report.py" --json "$d" > "$d/.memory-summary.tmp" \
                 || ! "$py" -c 'import json, sys; json.load(open(sys.argv[1]))' "$d/.memory-summary.tmp"; then
@@ -1583,7 +1590,7 @@ cmd_experiment_status() {
     echo "recovery timer: $(unit_state here dsv41-recovery.timer), service: $(unit_state here dsv41-recovery.service)"
     echo "known-good: $(kg_get kit) (armed $(kg_get armed)); production armed with: $(armed_kit || echo none)"
     echo "automatic starts: $(auto_starts || echo '?') of $AUTO_STARTS_MAX used in the last $((AUTO_START_WINDOW_S / 3600)) h"
-    echo "attention: $(grep -c . "$ATTN" 2>/dev/null || echo 0) unacknowledged line(s) (window.sh attention)"
+    echo "attention: $( [[ -e $ATTN ]] || { echo 0; exit; }; awk 'END {print NR}' "$ATTN" 2>/dev/null || echo '?') unacknowledged line(s) (window.sh attention)"
     tail -n 5 "$R/windows/recovery.log" 2>/dev/null || true
 }
 

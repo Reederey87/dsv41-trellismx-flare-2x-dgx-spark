@@ -151,6 +151,18 @@ def test_the_watchdog_launch_carries_its_reservation_into_the_window(tmp_path):
     assert any(c.startswith("systemd-run") and f"--setenv=DSV41_START={ts}" in c for c in calls(tmp_path))
 
 
+def test_experiment_status_counts_attention_once_after_an_ack(tmp_path):
+    r = bash(tmp_path, 'armed_kit() { return 1; }; unit_state() { echo inactive; }; log "ATTENTION: q"; '
+                       'cmd_attention ack >/dev/null; cmd_experiment_status')
+    assert "attention: 0 unacknowledged line(s)" in r.stdout
+
+
+def test_a_restarted_supervisor_restarts_the_refund_clock(tmp_path):
+    r = bash(tmp_path, WD + 'mkwin kept; window_boot() { echo this; }\ncmd_watchdog')
+    assert "supervisor of lil-20261230T000000Z was down; restarted it" in r.stdout
+    assert (tmp_path / "windows" / "lil-20261230T000000Z" / "unhealthy").exists()
+
+
 def test_experiment_status_prints_the_start_budget_and_attention(tmp_path):
     r = bash(tmp_path, 'armed_kit() { return 1; }; unit_state() { echo inactive; }; log "ATTENTION: q"; cmd_experiment_status')
     assert "automatic starts: 0 of 3 used in the last 6 h" in r.stdout and "attention: 1 unacknowledged" in r.stdout
@@ -327,6 +339,30 @@ def test_rotation_never_leaves_the_name_missing_and_survives_a_failed_fresh_file
     assert not (tmp_path / "memory-0.jsonl.new").exists()
 
 
+def test_a_rotation_that_fails_after_linking_leaves_no_second_name(tmp_path, monkeypatch):
+    mw = load("memwatch")
+    out = tmp_path / "memory-0.jsonl"
+    log = mw.RotatingLog(out, max_bytes=100)
+    log.write("a" * 60 + "\n")
+    monkeypatch.setattr(mw.os, "replace", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+    log.write("b" * 60 + "\n")
+    assert not (tmp_path / "memory-0.jsonl.1").exists()  # else the report would count every line twice
+    assert out.read_text() == "a" * 60 + "\n" + "b" * 60 + "\n"
+
+
+@LINUX
+def test_worker_log_cap_reaches_the_worker_as_one_quoted_command(tmp_path):
+    # ssh joins its command words with spaces and the remote shell parses them again: emulate exactly that.
+    state = tmp_path / "windows" / "w"
+    state.mkdir(parents=True)
+    (state / "rank-1.log").write_bytes(b"x" * (3 << 20))
+    body = (GNU + f'STATE={state}; LOG_CAP_MB=2; timeout() {{ shift; "$@"; }}; '
+            'ssh() { shift 10; bash -c "$*"; }; cap_logs')
+    r = bash(tmp_path, body)
+    assert r.returncode == 0, r.stderr
+    assert (state / "rank-1.log").stat().st_size == 0 and (state / "rank-1.log.1").stat().st_size == 3 << 20
+
+
 def test_cap_log_keeps_one_copy_and_empties_the_log_in_place(tmp_path):
     log = tmp_path / "rank-0.log"
     log.write_bytes(b"x" * (3 << 20))
@@ -357,6 +393,22 @@ def test_prune_removes_old_logs_keeps_receipts_and_the_open_window(tmp_path):
     assert sorted(p.name for p in old.iterdir()) == ["bench-1.jsonl", "identity.txt", "memory-summary.json", "pruned"]
     assert json.loads((old / "memory-summary.json").read_text())[0]["lowest_gib"] == 9.0
     assert (fresh / "rank-0.log").exists() and (current / "rank-0.log").exists()
+
+
+def test_prune_rewrites_a_corrupt_summary_and_skips_names_that_are_not_windows(tmp_path):
+    windows = tmp_path / "windows"
+    d = windows / "lil-20261201T000000Z"
+    odd = windows / "lil-x\nlil-20261201T000000Z"
+    for folder in (d, odd):
+        folder.mkdir(parents=True)
+        (folder / "memory-0.jsonl").write_text(json.dumps({"seq": 0, "avail_gib": 9.0, "breach": None}) + "\n")
+        (folder / "memory-summary.json").write_text("{trunc")  # cut short by a full disk
+        age(folder, 20 * 86400)
+    (windows / ".memwatch_report.py").write_text((WINDOW / "memwatch_report.py").read_text())
+    r = bash(tmp_path, "PRUNE_DAYS=7 prune_node", DSV41_PY=sys.executable)
+    assert r.returncode == 0, r.stderr
+    assert json.loads((d / "memory-summary.json").read_text())[0]["lowest_gib"] == 9.0
+    assert (odd / "memory-0.jsonl").exists() and not (odd / "pruned").exists()
 
 
 def test_prune_keeps_the_telemetry_when_its_summary_fails(tmp_path):

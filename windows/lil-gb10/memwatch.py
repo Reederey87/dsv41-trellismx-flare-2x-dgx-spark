@@ -105,6 +105,11 @@ class RotatingLog:
         except OSError:
             handle.close()
             fresh.unlink(missing_ok=True)
+            try:  # a .1 that is only a second name of the current file would be read twice by the report
+                if old.exists() and os.path.samefile(old, self.path):
+                    old.unlink()
+            except OSError:
+                pass
             return
         self.handle.close()
         self.handle, self.size = handle, 0
