@@ -46,7 +46,10 @@ def test_conf_is_isolated_from_other_trees_and_user_config():
     assert c["R"] == "/home/nvidia/dsv41-flare"
     assert c["API_PORT"] != "8001" and c["RENDEZVOUS_PORT"] != "29800"
     assert c["BIN"].startswith(c["R"] + "/bin/flare-0.8.0/")
-    assert "/v0.8.0/" in c["FLARE_URL"] and len(c["FLARE_TGZ_SHA256"]) == 64
+    assert "/v0.8.0/" in c["FLARE_URL"]
+    # The release archive equals the published SHA256SUMS and GitHub asset digest; the executable is what it holds.
+    assert c["FLARE_TGZ_SHA256"] == "9d862689009e7e6e60942f734ea4f3d4123cadeedc5d33c2795777a3c617d50e"
+    assert c["FLARE_EXE_SHA256"] == "e1e1d1af44686f1b0ff7c3a75a5fd33b19fa412766805b3fa1c8d5e32aea9ea0"
     assert len(c["REVISION"]) == 40 and len(c["PUBLISHER_KEY_FPR"]) == 64
     assert "~" not in (WINDOW / "window.conf").read_text().replace("# ", "")
     assert c["RANK_MAX_S"] == "infinity" and int(c["DEADLINE_S"]) > int(c["DOWNLOAD_TIMEOUT_S"])

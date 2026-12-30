@@ -1,8 +1,8 @@
-# LIL 2.65 bpw control window (2x DGX Spark, Flare v0.7.11)
+# LIL 2.65 bpw control window (2x DGX Spark, Flare)
 
 This window brings up the published `local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE`
 GB10 core (gb10 branch, commit `72eace01`, deployment `gb10-tp2-cluster`). It runs on the prebuilt
-Flare v0.7.11 release binary across both Sparks. On 2026-12-26 the owner made it the cluster's
+Flare release binary pinned in `window.conf` (v0.8.0 since TODO P2-0; v0.7.11 before) across both Sparks. On 2026-12-26 the owner made it the cluster's
 production recipe: it keeps serving, and the production watchdog (below) starts it at boot
 and after a failure.
 
@@ -548,9 +548,9 @@ publisher's), this recipe comes within 3% of the card's code, eight-request and 
 ## Known risks
 
 - **Flare #1387:** when Engram tables are read from disk, a slow prefill can trip a hard-coded 120 s
-  graph deadline, and the server exits. The fix (#1408) is not in v0.7.11. The reporter used NFS;
-  here the tables are on local NVMe. After `keep`, an exit fails G4 and the health supervisor closes the
-  window. Flare v0.8.0 contains the fix (TODO P2-0).
+  graph deadline, and the server exits. The fix (#1408, commit `b5b7df79`) is in v0.8.0, so this risk
+  applies only to the v0.7.11 rollback arm. The reporter used NFS; here the tables are on local NVMe.
+  After `keep`, an exit fails G4 and the health supervisor closes the window.
 - **Flare #1137:** a forced `tool_choice` combined with thinking. Flare serves DeepSeek V4.1 with
   thinking on by default, so the required smoke checks send `reasoning_effort: none`.
 - **Unauthenticated rendezvous:** the two ranks meet on the private point-to-point fabric without a
