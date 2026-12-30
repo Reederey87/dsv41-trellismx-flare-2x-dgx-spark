@@ -12,13 +12,21 @@ import http.client
 import itertools
 import json
 import random
+import subprocess
 import threading
 import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from spec_metrics import counter_delta, parse_counters, parse_per_position, per_position_delta
+from spec_metrics import counter_delta, metric_sum, parse_counters, parse_per_position, per_position_delta
+
+SAMPLERS = {"deepseek": 1.0, "glm": 0.95}  # top_p at temperature 1.0: DeepSeek's recommended, the GLM-era receipts
+TASKS = (("prose", "Write a detailed account of a voyage across the Pacific Ocean."),
+         ("code", "Write a Python LRU cache with tests and explain its complexity."),
+         ("structured", ("Return only a JSON array of twelve fictional ships, each with name, home port, "
+                         "tonnage, crew size, year built and a list of three ports of call.")))
+GPU_QUERY = "clocks.sm,clocks.mem,temperature.gpu,power.draw,clocks_throttle_reasons.active"
 
 
 def digest(value):
@@ -96,6 +104,38 @@ def validate_prefill(rows, length):
         raise ValueError("prefill exact-length or observed cold-cache contract failed")
 
 
+def node_context(worker=None):
+    """GPU clocks, temperature, power, throttle reasons and MemAvailable, on this node or over ssh on the worker.
+
+    Evidence for reading a verdict (a hot or throttled block), never a gate; a failed probe is recorded as text."""
+    command = ["/bin/sh", "-c", "nvidia-smi --query-gpu=" + GPU_QUERY + " --format=csv,noheader,nounits; "
+               "awk '/^MemAvailable:/ {print $2}' /proc/meminfo"]
+    if worker:
+        command = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "-n", worker, command[-1]]
+    try:
+        out = subprocess.run(command, capture_output=True, text=True, timeout=20, check=True).stdout.split("\n")
+        values = [v.strip() for v in out[0].split(",")]
+        context = dict(zip(GPU_QUERY.split(","), values, strict=True))
+        context["memavailable_gib"] = round(int(out[1]) / 1048576, 2)
+        return context
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as error:
+        return {"unavailable": str(error)[:200]}
+
+
+def server_start(pid):
+    """This boot and the start time of the serving process (rank 0's MainPID, from window.sh): a restart changes it,
+    a rerun of the bench on the same server does not. None unless that pid is a running flare process."""
+    if not pid or pid <= 0:
+        return None
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        if Path(f"/proc/{pid}/comm").read_text().strip() != "flare":
+            return None
+        return f"{boot}:{int(Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19])}"
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def server_cap(base, model):
     """The served model's per-request token cap from /v1/models (max_model_len), or None if not reported."""
     with urllib.request.urlopen(base + "/v1/models", timeout=30) as response:
@@ -114,19 +154,31 @@ def main():
     parser.add_argument("--seed", type=int, default=20261115)
     parser.add_argument("--lengths", default="8192,16384,32768,65536,131072")
     parser.add_argument("--concurrency", default="1,2,4,8")
-    parser.add_argument("--decode-tokens", type=int, default=200)
+    parser.add_argument("--decode-tokens", type=int, default=512)
     parser.add_argument("--slot-cap", type=int, required=True)
+    parser.add_argument("--sampler", choices=("deepseek", "glm", "both"), default="deepseek")
+    parser.add_argument("--warmup", choices=("basic", "full"), default="full",
+                        help="full: one cold prompt per length and one decode batch per concurrency first")
+    parser.add_argument("--worker", help="ssh target of the worker, for its clocks and memory per cell")
+    parser.add_argument("--window", help="the window label (window.sh passes it); default: the output's folder name")
+    parser.add_argument("--server-pid", type=int, help="rank 0's MainPID (window.sh passes it), for server_start")
     args = parser.parse_args()
     args.base = args.base.rstrip("/")
     if args.reps < 1 or args.decode_tokens < 2:
         parser.error("positive reps and decode budget >=2 required")
+    samplers = list(SAMPLERS) if args.sampler == "both" else [args.sampler]
     vocab = vocabulary(args.tokenizer)
     cap = server_cap(args.base, args.model)
     skipped = 0
     manifest = {"max_model_len": cap, "schema": 1, "engine": "flare", "seed": args.seed, "model": args.model,
                 "tokenizer_sha256": hashlib.sha256(args.tokenizer.read_bytes()).hexdigest(),
-                "temperature": 1.0, "top_p": 0.95, "slot_cap": args.slot_cap,
+                "temperature": 1.0, "top_p": {name: SAMPLERS[name] for name in samplers},
+                "slot_cap": args.slot_cap, "warmup": args.warmup, "tasks": [t for t, _ in TASKS],
+                "window": args.window or args.out.resolve().parent.name, "server_start": server_start(args.server_pid),
                 "reps": args.reps, "decode_budget": args.decode_tokens,
+                "lengths": [int(x) for x in args.lengths.split(",")],
+                "concurrency": [int(x) for x in args.concurrency.split(",")],
+                "foreign_requests_definition": "flare_http_requests_total delta minus the requests the cell sent",
                 "decode_rate_definition": "completion_tokens / (stream_end - first_output); includes first burst",
                 "p99_itl_definition": "p99 gap between non-empty SSE chunks (a chunk may carry several tokens)",
                 "qualification": "measurement only; no adoption decision"}
@@ -135,13 +187,9 @@ def main():
         output.write(json.dumps({"manifest": manifest}) + "\n")
         output.flush()
 
-        def body(seed):
-            return {"model": args.model, "temperature": 1.0, "top_p": 0.95, "seed": seed,
+        def body(seed, sampler=samplers[0]):
+            return {"model": args.model, "temperature": 1.0, "top_p": SAMPLERS[sampler], "seed": seed,
                     "stream": True, "stream_options": {"include_usage": True}}
-
-        warm = body(args.seed)
-        warm.update(prompt=prompt_ids(vocab, 128, [args.seed, "warm"]), max_tokens=8)
-        stream(args.base, "/v1/completions", warm)
 
         def batch(route, bodies):
             barrier = threading.Barrier(len(bodies))
@@ -162,13 +210,68 @@ def main():
             output.flush()
             print(json.dumps({k: v for k, v in row.items() if k != "requests"}), flush=True)
 
-        def metrics():  # optional evidence: a failure is recorded, never fatal to the run
+        def scrape():
             try:
                 with urllib.request.urlopen(args.base + "/metrics", timeout=10) as response:
-                    raw = response.read().decode()
+                    return response.read().decode()
+            except (OSError, http.client.HTTPException) as error:
+                return error
+
+        def total(raw, name):  # an optional counter: None when unreadable, never fatal
+            if isinstance(raw, Exception):
+                return None
+            try:
+                return metric_sum(raw, name)
+            except ValueError:
+                return None
+
+        def metrics(raw):  # optional evidence: a failure is recorded, never fatal to the run
+            if isinstance(raw, Exception):
+                return {"unavailable": str(raw)}, {}
+            try:
                 return parse_counters(raw, "flare"), parse_per_position(raw)
-            except (OSError, ValueError, http.client.HTTPException) as error:  # e.g. no draft counters
+            except ValueError as error:  # e.g. no draft counters
                 return {"unavailable": str(error)}, {}
+
+        def cell(route, bodies):
+            """One cell: context, counters before and after, and the requests nobody in this bench sent."""
+            context = {"head": node_context()}
+            if args.worker:
+                context["worker"] = node_context(args.worker)
+            before = scrape()
+            rows, wall = batch(route, bodies)
+            after = scrape()
+            # Generation and token-count requests; /metrics itself is not counted. A reset or unreadable counter
+            # leaves contamination unchecked (None), which the gate treats as a failed cell.
+            seen = [total(raw, "flare_http_requests_total") for raw in (before, after)]
+            foreign = None if None in seen or seen[1] < seen[0] else round(seen[1] - seen[0]) - len(bodies)
+            extra = {"context": context, "foreign_requests": foreign}
+            if foreign is None:
+                extra["foreign_note"] = "flare_http_requests_total unreadable or reset: contamination not checked"
+            ns = [total(raw, "flare_speculative_gpu_nanoseconds_total") for raw in (before, after)]
+            rounds = [total(raw, "flare_speculative_rounds_total") for raw in (before, after)]
+            if None not in ns + rounds and ns[1] >= ns[0] and rounds[1] > rounds[0]:
+                extra["gpu_ms_per_round"] = (ns[1] - ns[0]) / (rounds[1] - rounds[0]) / 1e6
+            return rows, wall, before, after, extra
+
+        def warm_up():
+            item = body(args.seed)
+            item.update(prompt=prompt_ids(vocab, 128, [args.seed, "warm"]), max_tokens=8)
+            stream(args.base, "/v1/completions", item)
+            if args.warmup == "basic":
+                return
+            for length in map(int, args.lengths.split(",")):  # every prefill shape once, never a measured prompt
+                if cap is None or length + 1 <= cap:
+                    item = body(args.seed)
+                    item.update(prompt=prompt_ids(vocab, length, [args.seed, "warm", length]), max_tokens=1)
+                    stream(args.base, "/v1/completions", item)
+            for concurrency in map(int, args.concurrency.split(",")):  # every speculative batch size once
+                bodies = []
+                for i in range(concurrency):
+                    item = body(args.seed + i)
+                    item.update(messages=[{"role": "user", "content": f"Warm-up {i}. {TASKS[0][1]}"}], max_tokens=64)
+                    bodies.append(item)
+                batch("/v1/chat/completions", bodies)
 
         def speculative(before, after):
             if "unavailable" in before or "unavailable" in after:
@@ -182,6 +285,7 @@ def main():
             return {"speculative_delta": delta, "acceptance_length": 1 + delta["accepted"] / delta["drafts"],
                     "draft_accept_rate": delta["accepted"] / delta["draft_tokens"]}
 
+        warm_up()
         for rep in range(args.reps):
             for concurrency in map(int, args.concurrency.split(",")):
                 for length in map(int, args.lengths.split(",")):
@@ -195,27 +299,25 @@ def main():
                         item = body(args.seed + i)
                         item.update(prompt=prompt_ids(vocab, length, [args.seed, rep, concurrency, length, i]), max_tokens=1)
                         bodies.append(item)
-                    rows, wall = batch("/v1/completions", bodies)
+                    rows, wall, _, _, extra = cell("/v1/completions", bodies)
                     validate_prefill(rows, length)
                     for row in rows:
                         row["prefill_tok_s"] = row["prompt_tokens"] / row["ttft_s"]
-                    emit({"kind": "prefill", "rep": rep, "concurrency": concurrency,
-                          "length": length, "slot_cap": args.slot_cap, "wall_s": wall, "requests": rows})
-                for task, prompt in (("prose", "Write a detailed account of a voyage across the Pacific Ocean."),
-                                     ("code", "Write a Python LRU cache with tests and explain its complexity.")):
+                    emit({"kind": "prefill", "rep": rep, "concurrency": concurrency, "length": length,
+                          "slot_cap": args.slot_cap, "wall_s": wall, "requests": rows, **extra})
+                for (task, prompt), sampler in itertools.product(TASKS, samplers):
                     bodies = []
                     for i in range(concurrency):
-                        item = body(args.seed + i)
-                        nonce = digest([args.seed, rep, concurrency, task, i])[:24]
+                        item = body(args.seed + i, sampler)
+                        nonce = digest([args.seed, rep, concurrency, task, sampler, i])[:24]
                         item.update(messages=[{"role": "user", "content": f"Session {nonce}. {prompt}"}], max_tokens=args.decode_tokens)
                         bodies.append(item)
-                    before, before_pos = metrics()
-                    rows, wall = batch("/v1/chat/completions", bodies)
-                    after, after_pos = metrics()
-                    record = {"kind": "decode", "task": task, "rep": rep, "concurrency": concurrency,
-                              "slot_cap": args.slot_cap, "wall_s": wall, "requests": rows,
+                    rows, wall, raw_before, raw_after, extra = cell("/v1/chat/completions", bodies)
+                    (before, before_pos), (after, after_pos) = metrics(raw_before), metrics(raw_after)
+                    record = {"kind": "decode", "task": task, "sampler": sampler, "rep": rep,
+                              "concurrency": concurrency, "slot_cap": args.slot_cap, "wall_s": wall, "requests": rows,
                               "aggregate_tok_s": sum(r["completion_tokens"] for r in rows) / wall,
-                              **speculative(before, after)}
+                              **speculative(before, after), **extra}
                     if "unavailable" not in before and "unavailable" not in after and (before_pos or after_pos):
                         try:
                             record["per_position_acceptance"] = per_position_delta(before_pos, after_pos)

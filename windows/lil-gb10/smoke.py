@@ -4,6 +4,14 @@ Required checks run with thinking off (Flare serves DeepSeek V4/V4.1 with thinki
 and a forced tool_choice with thinking is Flare #1137): model listed, exact arithmetic answer,
 streamed answer with usage, forced tool call with exactly the expected arguments. Informational
 (recorded, never gating): reasoning output with reasoning_effort=high.
+
+--dsml-trials N adds the tool-calling slice (TODO M-4), each check N times at temperature 1.0, top_p 1.0 and
+thinking off, and one informational trial with thinking on. Required, each N of N: a tool round trip through
+a tool result; a named tool_choice among two tools; tool_choice "required" on a prompt that needs no tool;
+a json_schema response_format that validates. Every call must name an offered tool with arguments that match
+its schema, and no reply may stop at max_tokens. Informational: two calls in parallel. Flare v0.7.11 renders a
+named choice like auto and answers a wrong or missing call with HTTP 500, and constrains "required" only with
+thinking off (#1137, fixed by #1164 in v0.8.0), so the named check can fail on a v0.7.11 arm.
 """
 import argparse
 import json
@@ -44,7 +52,124 @@ def stream(base, body, timeout=600):
     return "".join(pieces), usage, done, finish
 
 
-def run(base, model):
+WEATHER = {"type": "function", "function": {
+    "name": "get_temperature", "description": "Read a city's temperature in Celsius.",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                   "required": ["city"], "additionalProperties": False}}}
+TIME = {"type": "function", "function": {
+    "name": "get_local_time", "description": "Read a city's local time.",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}},
+                   "required": ["city"], "additionalProperties": False}}}
+SHIP = {"type": "object", "properties": {"name": {"type": "string"}, "crew": {"type": "integer"},
+                                         "ports": {"type": "array", "items": {"type": "string"}, "minItems": 3,
+                                                   "maxItems": 3}},
+        "required": ["name", "crew", "ports"], "additionalProperties": False}
+# -7, -7.0, a Unicode minus or "minus seven", then sentence punctuation is fine but no further digits (-7.5, -70).
+MINUS_SEVEN = re.compile(r"(?<![\d.])(?:-|\u2212|minus\s)\s?(?:7(?:\.0+)?|seven)(?!\.?\d)", re.IGNORECASE)
+
+
+def conforms(value, schema):
+    """The json_schema subset these checks use: object, string, integer, array with item counts."""
+    kind = schema["type"]
+    if kind == "object":
+        return (isinstance(value, dict) and set(schema["required"]) <= set(value)
+                and set(value) <= set(schema["properties"])
+                and all(conforms(value[k], schema["properties"][k]) for k in value))
+    if kind == "array":
+        return (isinstance(value, list) and schema.get("minItems", 0) <= len(value) <= schema.get("maxItems", len(value))
+                and all(conforms(v, schema["items"]) for v in value))
+    if kind == "integer":  # JSON Schema: any integral number, 40.0 included, never a boolean
+        return isinstance(value, (int, float)) and not isinstance(value, bool) and float(value).is_integer()
+    return isinstance(value, str) and value.strip() != ""
+
+
+def dsml_checks(base, model, think=False):
+    """(name, required, function) for the tool-calling slice; thinking on is always informational."""
+    declared = {t["function"]["name"]: t["function"]["parameters"] for t in (WEATHER, TIME)}
+
+    def body(content, **extra):
+        messages = content if isinstance(content, list) else [{"role": "user", "content": content}]
+        return {"model": model, "messages": messages, "temperature": 1.0, "top_p": 1.0, "max_tokens": 2048,
+                "reasoning_effort": "high" if think else "none", **extra}
+
+    def message(reply):
+        choice = reply["choices"][0]
+        if choice.get("finish_reason") == "length":
+            raise ValueError("cut off at max_tokens")
+        return choice["message"]
+
+    def calls(reply, offered, city=None):
+        """The reply's tool calls; each must name an offered function with arguments that match its schema."""
+        out = []
+        for c in message(reply).get("tool_calls") or []:
+            name = (c.get("function") or {}).get("name")
+            if c.get("type") != "function" or not c.get("id") or name not in offered:
+                raise ValueError(f"call {c!r}: not a typed function call with an id to an offered tool")
+            arguments = json.loads(c["function"].get("arguments") or "null")
+            if not conforms(arguments, declared[name]):
+                raise ValueError(f"{name} arguments {arguments!r} do not match its schema")
+            if city and arguments["city"].strip().lower() != city:
+                raise ValueError(f"{name} called for {arguments['city']!r}, not {city}")
+            out.append(c)
+        return out
+
+    def round_trip():
+        ask = [{"role": "user", "content": "What is the temperature in Oslo? Use the tool, then answer in one "
+                                           "sentence that gives the temperature as a signed number."}]
+        first = call(base, "/v1/chat/completions", body(ask, tools=[WEATHER]))
+        tool_calls = calls(first, {"get_temperature"}, "oslo")
+        if len(tool_calls) != 1:
+            raise ValueError(f"expected one get_temperature call, got {tool_calls}")
+        reply = [*ask, {"role": "assistant", "content": message(first).get("content") or "", "tool_calls": tool_calls},
+                 {"role": "tool", "tool_call_id": tool_calls[0]["id"], "content": "-7"}]
+        second = message(call(base, "/v1/chat/completions", body(reply, tools=[WEATHER])))
+        text = second.get("content") or ""
+        if second.get("tool_calls") or not MINUS_SEVEN.search(text):
+            raise ValueError(f"the answer does not give the tool's -7: {text[-200:]!r}")
+        return {"answer": text[-120:]}
+
+    def named():
+        reply = call(base, "/v1/chat/completions", body(
+            "What is the temperature in Lima?", tools=[WEATHER, TIME],
+            tool_choice={"type": "function", "function": {"name": "get_local_time"}}))
+        tool_calls = calls(reply, {"get_local_time"}, "lima")
+        if len(tool_calls) != 1:
+            raise ValueError(f"named get_local_time once, got {len(tool_calls)} call(s)")
+        return {"arguments": json.loads(tool_calls[0]["function"]["arguments"])}
+
+    def required():
+        reply = call(base, "/v1/chat/completions", body("Say hello.", tools=[WEATHER], tool_choice="required"))
+        tool_calls = calls(reply, {"get_temperature"})
+        if not tool_calls:
+            raise ValueError(f"tool_choice required gave no call: {(message(reply).get('content') or '')[-120:]!r}")
+        return {"calls": len(tool_calls)}
+
+    def schema():
+        reply = call(base, "/v1/chat/completions", body(
+            "Invent one ship with its crew size and three ports of call.",
+            response_format={"type": "json_schema", "json_schema": {"name": "ship", "strict": True, "schema": SHIP}}))
+        value = json.loads(message(reply).get("content") or "")
+        if not conforms(value, SHIP):
+            raise ValueError(f"does not match the schema: {value}")
+        return {"keys": sorted(value)}
+
+    def parallel():
+        reply = call(base, "/v1/chat/completions", body(
+            "Get the temperature in Oslo and in Lima. Call the tool for both cities at once.", tools=[WEATHER],
+            parallel_tool_calls=True))
+        cities = sorted(json.loads(c["function"]["arguments"])["city"].strip().lower()
+                        for c in calls(reply, {"get_temperature"}))
+        if cities != ["lima", "oslo"]:
+            raise ValueError(f"expected two calls, Lima and Oslo, got {cities}")
+        return {"cities": cities}
+
+    suffix = "_thinking" if think else ""
+    return [(f"dsml_round_trip{suffix}", not think, round_trip), (f"dsml_named_choice{suffix}", not think, named),
+            (f"dsml_required_choice{suffix}", not think, required), (f"dsml_json_schema{suffix}", not think, schema),
+            (f"dsml_parallel{suffix}", False, parallel)]
+
+
+def run(base, model, dsml_trials=0):
     results = []
 
     def body(content, **extra):
@@ -110,7 +235,23 @@ def run(base, model):
     check("stream_with_usage", True, streamed)
     check("forced_tool_call", True, tool)
     check("reasoning_high", False, reasoning)
+    for trial in range(dsml_trials):
+        for name, required, function in dsml_checks(base, model):
+            check(f"{name}#{trial + 1}", required, function)
+    if dsml_trials:
+        for name, required, function in dsml_checks(base, model, think=True):
+            check(name, required, function)
     return results
+
+
+def summary(results):
+    """Pass counts per check name, trials folded together."""
+    counts = {}
+    for r in results:
+        name = r["name"].split("#")[0]
+        passed, total = counts.get(name, (0, 0))
+        counts[name] = (passed + r["passed"], total + 1)
+    return {name: f"{p}/{t}" for name, (p, t) in counts.items()}
 
 
 def main():
@@ -118,10 +259,13 @@ def main():
     parser.add_argument("--base", required=True)
     parser.add_argument("--model", required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--dsml-trials", type=int, default=0, help="tool-calling slice trials (20 for a Flare window)")
     args = parser.parse_args()
-    results = run(args.base.rstrip("/"), args.model)
+    if args.dsml_trials < 0:
+        parser.error("--dsml-trials is 0 (none) or more")
+    results = run(args.base.rstrip("/"), args.model, args.dsml_trials)
     passed = all(r["passed"] for r in results if r["required"])
-    args.out.write_text(json.dumps({"passed": passed, "checks": results}, indent=2) + "\n")
+    args.out.write_text(json.dumps({"passed": passed, "summary": summary(results), "checks": results}, indent=2) + "\n")
     return 0 if passed else 1
 
 
