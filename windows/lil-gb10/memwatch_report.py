@@ -32,7 +32,8 @@ def summarise(lines):
         out["first"] = out["first"] or record.get("time")
         out["last"] = record.get("time") or out["last"]
         out["would_fire"] += bool(record.get("would_fire"))
-        out["worker_would_fire"] += int(record.get("worker_would_fire") or 0)
+        fired = record.get("worker_would_fire")
+        out["worker_would_fire"] += fired if isinstance(fired, int) else 0
         out["warn"] += bool(record.get("warn"))
         if record.get("breach"):
             out["breach"] += 1
@@ -56,22 +57,21 @@ def summarise(lines):
 
 
 def receipts(folder, rank):
-    """The lines of memory-<rank>.jsonl in time order: the rotated file first."""
-    lines = []
+    """The lines of memory-<rank>.jsonl in time order, the rotated file first; streamed, never held whole."""
     for name in (f"memory-{rank}.jsonl.1", f"memory-{rank}.jsonl"):
         path = Path(folder) / name
         if path.exists():
-            lines.extend(path.read_text(errors="replace").splitlines())
-    return lines
+            with path.open(errors="replace") as handle:
+                yield from handle
 
 
 def report(folders):
     rows = []
     for folder in folders:
         for rank in (0, 1):
-            lines = receipts(folder, rank)
-            if lines:
-                rows.append({"window": Path(folder).name, "rank": rank, **summarise(lines)})
+            summary = summarise(receipts(folder, rank))
+            if summary["lines"] or summary["unreadable"]:
+                rows.append({"window": Path(folder).name, "rank": rank, **summary})
     return rows
 
 

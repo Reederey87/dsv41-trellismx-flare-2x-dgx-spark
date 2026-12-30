@@ -84,7 +84,9 @@ attention_note() {  # TEXT: kept for a person when it asks for one; best effort,
     local last=""
     if [[ -s $ATTN ]]; then last=$(tail -n 1 "$ATTN" 2>/dev/null | sed 's/^\[[^]]*\] //') || last=""; fi
     [[ $last == "$1" ]] && return 0
-    { mkdir -p "${ATTN%/*}" && printf '[%s] %s\n' "$(date -u +%FT%TZ)" "$1" >> "$ATTN"; } 2>/dev/null || true
+    # Under a short lock that `attention ack` also takes, so no line lands between its copy and its emptying.
+    ( mkdir -p "${ATTN%/*}" && exec 4>>"$ATTN.lock" && flock -w 2 4 \
+        && printf '[%s] %s\n' "$(date -u +%FT%TZ)" "$1" >> "$ATTN" ) 2>/dev/null || true
 }
 die() { log "FAIL: $*"; exit 1; }
 refuse() { log "REFUSED: $*"; exit 3; }  # a start refused before it touched anything
@@ -177,15 +179,25 @@ install_node() {  # runs on each node with window.conf in the environment
     printf '%s ok\n' "$(hostname)"
 }
 
+install_allowed() {  # 0 when this kit may write the shared runtime tree now (TODO M-6); unknown refuses
+    local unit="$HOME/.config/systemd/user/dsv41-watchdog.service" kit enabled
+    [[ -e $EXP ]] && return 0
+    [[ -e $unit ]] || return 0  # a fresh cluster: no production watchdog installed yet
+    kit=$(watchdog_unit_kit) || return 1
+    [[ -n $kit ]] || return 1
+    [[ $kit == "$KIT" ]] && return 0
+    # Another kit's production: only when it is positively disarmed, not merely stopped for the night.
+    enabled=$(systemctl --user is-enabled dsv41-watchdog.timer 2>/dev/null) || true
+    [[ $enabled == disabled ]] && stopped "$(unit_state here dsv41-watchdog.timer)"
+}
+
 cmd_install() {
-    local armed
     mkdir -p "$R/windows"
+    tx_lock 60 || die "the production lock is busy"  # lock order: production, then window
     lock_wait 60 || die "another controller command holds the lock"
     # The runtime tree (config.toml, trust.toml, cores/) is shared by every kit: outside an experiment only the
-    # armed kit installs, so another kit cannot change what the next automatic start runs (TODO M-6).
-    armed=$(armed_kit) || armed=""
-    [[ -e $EXP || -z $armed || $armed == "$KIT" ]] \
-        || die "production is armed with $armed: install another kit only inside an experiment (window.sh experiment begin)"
+    # production kit installs, so another kit cannot change what the next automatic start runs (TODO M-6).
+    install_allowed || die "production belongs to $(watchdog_unit_kit || echo 'an unreadable unit'): install another kit only inside an experiment (window.sh experiment begin), or after window.sh disarm"
     [[ -s $KIT/tokenizer.json ]] || die "stage tokenizer.json next to window.sh (it is not in Git)"
     [[ $(sha256sum "$KIT/tokenizer.json" | cut -d' ' -f1) == "$TOKENIZER_SHA256" ]] || die "tokenizer digest"
     install -m 0644 "$KIT/tokenizer.json" "$R/.tokenizer.tmp"
@@ -200,7 +212,8 @@ node_facts() {  # printed by both nodes; every probe failure prints ERR, never a
     v=$(uname -r) || v=ERR; echo "kernel=${v:-ERR}"
     v=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader) || v=ERR; echo "driver=${v:-ERR}"
     v=$(cat /proc/sys/vm/min_free_kbytes) || v=ERR; echo "min_free_kbytes=${v:-ERR}"
-    v=$(df -BG --output=avail "$R" | tail -1 | tr -dc 0-9) || v=ERR; echo "disk_free_gb=${v:-ERR}"
+    v=$(df -B1 --output=avail "$R" | tail -1 | tr -dc 0-9) && [[ -n $v ]] && v=$((v >> 30)) || v=ERR  # rounded down
+    echo "disk_free_gb=${v:-ERR}"
     v=$(du -s -BG "$R/cores" "$R/hf" | awk '{s += $1 + 0} END {print s + 0}') || v=ERR; echo "cores_gb=${v:-ERR}"
     v=$(sha256sum "$R/lil-publisher.json" | cut -d' ' -f1) || v=ERR; echo "publisher=${v:-ERR}"
     v=$(sha256sum "$R/config.toml" | cut -d' ' -f1) || v=ERR; echo "config=${v:-ERR}"
@@ -272,7 +285,12 @@ cmd_fence() {
     STATE="$R/windows/$label"; LABEL=$label
     cp /proc/sys/kernel/random/boot_id "$STATE/boot-id" || die "cannot record the boot id"
     printf '%s\n' "$KIT" > "$STATE/kit" || die "cannot record the kit"
-    if [[ -n ${DSV41_AUTO:-} ]]; then touch "$STATE/auto" || die "cannot mark the window automatic"; fi
+    # An automatic window records the watchdog reservation it was launched with (empty for a recovery start),
+    # so only that reservation can be refunded (refund_start).
+    if [[ -n ${DSV41_AUTO:-} ]]; then
+        [[ ${DSV41_START:-} =~ ^[0-9]*$ ]] || die "DSV41_START is not a start record"
+        printf '%s\n' "${DSV41_START:-}" > "$STATE/auto" || die "cannot mark the window automatic"
+    fi
     systemctl --user stop dsv41-lil-deadline.timer 2>/dev/null || true
     systemd-run --user --collect --unit dsv41-lil-deadline --on-active="${secs}s" \
         --timer-property=AccuracySec=1s --timer-property=RemainAfterElapse=no \
@@ -305,8 +323,8 @@ cmd_download() {
     # stdout (the cache entry folder Flare prints) and the exit code go to their own files,
     # published atomically: a collected transient unit cannot tell success from "never ran".
     # Every start resolves the prepared local core offline, manual ones too (TODO M-6): a candidate binary must
-    # never download into the shared store. DSV41_ONLINE=1 allows the first download of a new revision.
-    [[ -n ${DSV41_ONLINE:-} && -z ${DSV41_AUTO:-} ]] || args+=(--offline)
+    # never download into the shared store. DSV41_ONLINE=1 (exactly) allows the first download of a new revision.
+    [[ ${DSV41_ONLINE:-} == 1 && -z ${DSV41_AUTO:-} ]] || args+=(--offline)
     for rank in 0 1; do
         if [[ $rank == 1 ]]; then where=peer_probe; else where=here; fi
         "$where" rm -f "$STATE/download-$rank.rc" "$STATE/download-$rank.dir"
@@ -725,6 +743,7 @@ cmd_supervise() {  # LABEL; once keeping starts, stops the candidate when it is 
                 health_fails=0
             else
                 health_fails=$((health_fails + 1))
+                touch "$STATE/unhealthy" 2>/dev/null || true  # restarts the refund clock (refund_start)
                 log "supervisor: /health $h ($health_fails of $SUPERVISE_HEALTH_FAILS)"
             fi
             (( keep_fails < 2 )) || why="keep interrupted after the dead-man timer was disarmed"
@@ -893,31 +912,39 @@ auto_starts() {  # starts recorded in the last AUTO_START_WINDOW_S; future and m
     local ledger="$R/windows/auto-starts" now
     now=$(date +%s) && [[ $now =~ ^[0-9]+$ ]] || return 1
     [[ -e $ledger ]] || : > "$ledger" || return 1
-    # "<time> refunded": a start that served, kept and healthy, for AUTO_START_REFUND_S (refund_start)
-    awk -v now="$now" -v w="$AUTO_START_WINDOW_S" \
-        '/^[0-9]+ refunded$/ {next} !/^[0-9]+$/ {c++; next} $1 + 0 > now - w {c++} END {print c + 0}' "$ledger"
+    # Plain timestamps only, the format every staged kit reads: a refund removes its line (refund_start).
+    awk -v now="$now" -v w="$AUTO_START_WINDOW_S" '!/^[0-9]+$/ {c++; next} $1 + 0 > now - w {c++} END {print c + 0}' "$ledger"
 }
 
-refund_start() {  # the bound automatic window, kept and healthy for AUTO_START_REFUND_S, gives its start back (TODO P0-6)
-    local ledger="$R/windows/auto-starts" kept fenced now
+refund_start() {  # the bound window, kept with no failed health check for AUTO_START_REFUND_S, gives its start back (TODO P0-6)
+    local ledger="$R/windows/auto-starts" ts kept bad now
     [[ -e $STATE/auto && -e $STATE/kept && ! -e $STATE/refunded ]] || return 0
-    kept=$(stat -c %Y "$STATE/kept") && fenced=$(stat -c %Y "$STATE/boot-id") && now=$(date +%s) || return 1
-    [[ $kept =~ ^[0-9]+$ && $fenced =~ ^[0-9]+$ && $now =~ ^[0-9]+$ ]] || return 1
-    (( now - kept >= AUTO_START_REFUND_S )) || return 0
+    ts=$(cat "$STATE/auto") || return 1
+    [[ -n $ts ]] || return 0  # a recovery or older-kit start holds no watchdog reservation
+    [[ $ts =~ ^[0-9]+$ ]] || return 1
+    kept=$(stat -c %Y "$STATE/kept") && now=$(date +%s) || return 1
+    bad=$(stat -c %Y "$STATE/unhealthy" 2>/dev/null) || bad=0  # the supervisor's last failed health check
+    [[ $kept =~ ^[0-9]+$ && $bad =~ ^[0-9]+$ && $now =~ ^[0-9]+$ ]] || return 1
+    (( now - kept >= AUTO_START_REFUND_S && now - bad >= AUTO_START_REFUND_S )) || return 0
     candidate_healthy || return 0
-    # The start this window used: the newest plain record at or before its fence (reserve_start runs first).
-    awk -v f="$fenced" 'BEGIN {best = -1} {rows[NR] = $0} /^[0-9]+$/ && $1 + 0 <= f + 0 && $1 + 0 >= best {best = $1 + 0; line = NR}
-        END {for (i = 1; i <= NR; i++) print (i == line ? rows[i] " refunded" : rows[i])}' "$ledger" \
-        > "$ledger.tmp" && mv "$ledger.tmp" "$ledger" || return 1
+    # Exactly this window's reservation, once: the audit file says whether it already went (a retry after a
+    # failure below finds it there). Legacy kits keep reading the ledger, which holds only plain timestamps.
+    if ! grep -qx "$ts" "$ledger.refunded" 2>/dev/null; then
+        if [[ -e $ledger ]]; then
+            awk -v ts="$ts" '!done && $0 == ts {done = 1; next} {print}' "$ledger" > "$ledger.tmp" \
+                && mv "$ledger.tmp" "$ledger" || return 1
+        fi
+        append_line "$ledger.refunded" "$ts" || return 1
+    fi
     touch "$STATE/refunded" || return 1
     wd_note "window $LABEL kept and healthy for $(( (now - kept) / 60 )) min: its automatic start no longer counts"
 }
 
-reserve_start() {  # record a start before it is launched; fails closed (a failed launch still counts)
+reserve_start() {  # record a start before it is launched and print its record; fails closed (a failed launch still counts)
     local ledger="$R/windows/auto-starts" now
     now=$(date +%s) && [[ $now =~ ^[0-9]+$ ]] || return 1
     # Repair a last line without its newline, so two starts never merge into one malformed line.
-    append_line "$ledger" "$now"
+    append_line "$ledger" "$now" && echo "$now"
 }
 
 append_line() {  # FILE TEXT: append one line, first repairing a last line that lacks its newline
@@ -986,7 +1013,7 @@ start_facts() {  # prints why a start must wait; nothing when both nodes pass (f
 }
 
 cmd_watchdog() {  # timer-driven and short; it never stops serving itself (only the client gate), and returns 0
-    local n why tries
+    local n why tries sup problems ts
     mkdir -p "$R/windows"
     if [[ -e $INHIBIT ]]; then wd_note "automatic starts are off for this boot (window.sh night)"; return 0; fi
     # An unreadable unit state counts as present (fail closed), but a person is told (TODO M-5).
@@ -1019,11 +1046,17 @@ cmd_watchdog() {  # timer-driven and short; it never stops serving itself (only 
             unknown) wd_note "ATTENTION: cannot tell when window $LABEL was opened; leaving it"; return 0 ;;
         esac
         if [[ -e $STATE/kept ]]; then
-            if present dsv41-lil-supervise.service; then
-                refund_start || wd_note "ATTENTION: could not refund the automatic start of $LABEL"
-                cap_logs || wd_note "ATTENTION: could not cap the logs of $LABEL"
+            sup=$(unit_state here dsv41-lil-supervise.service)
+            if [[ $sup == unknown ]]; then
+                wd_note "ATTENTION: the state of the supervisor of $LABEL cannot be read (systemd); waiting"; return 0
+            fi
+            if ! stopped "$sup"; then
                 ingress_sync || true  # the gate follows the window: open for the known-good arm only
-                wd_note "kept and supervised: $LABEL; client gate $(unit_state here dsv41-ingress.socket)"
+                # Best-effort upkeep after the gate, reported in the one line of this check.
+                problems=""
+                if [[ $sup == active ]]; then refund_start || problems+="; ATTENTION: could not refund the automatic start"; fi
+                cap_logs || problems+="; ATTENTION: could not cap the logs"
+                wd_note "kept and supervised: $LABEL; client gate $(unit_state here dsv41-ingress.socket)$problems"
                 return 0
             fi
             # The supervisor's own thresholds decide health; the watchdog never judges a kept window.
@@ -1049,8 +1082,8 @@ cmd_watchdog() {  # timer-driven and short; it never stops serving itself (only 
         wd_note "ATTENTION: $n automatic starts in the last $((AUTO_START_WINDOW_S / 3600)) h; waiting until the oldest leaves that period"
         return 0
     fi
-    reserve_start || { wd_note "ATTENTION: could not record a start; not starting"; return 0; }
-    if ! systemd-run --user --collect --unit dsv41-lil-serve /bin/bash "$SELF" serve --auto; then
+    ts=$(reserve_start) || { wd_note "ATTENTION: could not record a start; not starting"; return 0; }
+    if ! systemd-run --user --collect --unit dsv41-lil-serve --setenv=DSV41_START="$ts" /bin/bash "$SELF" serve --auto; then
         wd_note "ATTENTION: could not launch serve --auto (the start still counts)"; return 0
     fi
     wd_note "no open window: started serve --auto (automatic start $((n + 1)) of $AUTO_STARTS_MAX in $((AUTO_START_WINDOW_S / 3600)) h)"
@@ -1058,13 +1091,17 @@ cmd_watchdog() {  # timer-driven and short; it never stops serving itself (only 
 
 store_node() {  # runs on each node: the shared store's manifest, one line per item
     set -euo pipefail
-    local f
-    for f in trust.toml config.toml lil-publisher.json; do
-        if [[ -e $R/$f ]]; then printf '%s %s\n' "$f" "$(sha256sum "$R/$f" | cut -d' ' -f1)"; else printf '%s absent\n' "$f"; fi
+    local f v d list
+    for f in trust.toml config.toml lil-publisher.json; do  # every probe is its own checked assignment
+        if [[ -e $R/$f ]]; then v=$(sha256sum "$R/$f"); printf '%s %s\n' "$f" "${v%% *}"; else printf '%s absent\n' "$f"; fi
     done
-    # Names, sizes and modification times of every file and link under cores/ (no content hashing: 192 GiB).
-    printf 'cores %s\n' "$(cd "$R/cores" && find . \( -type f -o -type l \) -printf '%P %s %T@ %l\n' | LC_ALL=C sort | sha256sum | cut -d' ' -f1)"
-    printf 'cores-files %s\n' "$(cd "$R/cores" && find . \( -type f -o -type l \) | wc -l)"
+    # Every directory, file and link under cores/ and hf/ by name, type, size and time (no content hashing:
+    # 192 GiB). Flare may create an empty cache directory; that shows here too.
+    for d in cores hf; do
+        list=$(cd "$R/$d" && find . -printf '%y %P %s %T@ %l\n' | LC_ALL=C sort)
+        v=$(sha256sum <<<"$list")
+        printf '%s %s entries %s\n' "$d" "${v%% *}" "$(grep -c . <<<"$list")"
+    done
 }
 
 store_manifest() {  # both nodes' manifests, prefixed with the node
@@ -1086,7 +1123,7 @@ cmd_store() {  # [check FILE]
 }
 
 cmd_probe() {  # serving stopped: both ranks resolve their cores offline with this kit's binary; the store must not change
-    local before after rank where out
+    local before after rank where out failed=()
     mkdir -p "$R/windows"
     lock_wait 60 || die "another controller command holds the window lock"
     [[ ! -s $LABEL_FILE ]] || die "window $(cat "$LABEL_FILE") is open; probe only while serving is stopped"
@@ -1095,19 +1132,22 @@ cmd_probe() {  # serving stopped: both ranks resolve their cores offline with th
     echo "$FLARE_EXE_SHA256  $BIN" | sha256sum -c --quiet - || die "this kit's binary is not installed here (window.sh install)"
     [[ $(peer sha256sum "$BIN" | cut -d' ' -f1) == "$FLARE_EXE_SHA256" ]] || die "this kit's binary is not installed on the worker"
     before=$(store_manifest) || die "store manifest unavailable"
-    for rank in 0 1; do
+    for rank in 0 1; do  # a failed rank is reported after the store comparison, which runs regardless
         if [[ $rank == 1 ]]; then where=peer; else where=here; fi
-        out=$("$where" "$BIN" download "$REPO" --config "$R/config.toml" --revision "$REVISION" --offline \
+        if out=$("$where" "$BIN" download "$REPO" --config "$R/config.toml" --revision "$REVISION" --offline \
             --tensor-parallel "$TENSOR_PARALLEL" --core-cache "$R/cores" --cache-dir "$R/hf" \
-            --publisher-keys "$R/lil-publisher.json" --trust-store "$R/trust.toml" --rank "$rank" 2>&1) \
-            || die "rank $rank did not resolve offline with $BIN: $(tail -n 3 <<<"$out")"
-        log "probe rank $rank: $(tail -n 1 <<<"$out")"
+            --publisher-keys "$R/lil-publisher.json" --trust-store "$R/trust.toml" --rank "$rank" 2>&1); then
+            log "probe rank $rank: $(tail -n 1 <<<"$out")"
+        else
+            failed+=("rank $rank did not resolve offline with $BIN: $(tail -n 3 <<<"$out")")
+        fi
     done
-    after=$(store_manifest) || die "store manifest unavailable"
+    after=$(store_manifest) || die "store manifest unavailable after the resolve"
     if [[ $before != "$after" ]]; then
         diff <(printf '%s\n' "$before") <(printf '%s\n' "$after") || true
-        die "the offline resolve with $BIN changed the shared store"
+        die "the offline resolve with $BIN changed the shared store${failed:+ (and ${failed[*]})}"
     fi
+    (( ${#failed[@]} == 0 )) || die "${failed[*]} (the shared store is unchanged)"
     log "probe: both ranks resolved offline with $BIN; the shared store is unchanged"
 }
 
@@ -1123,8 +1163,9 @@ cap_log() {  # FILE: copy a log past LOG_CAP_MB to FILE.1 and empty it in place 
 cap_logs() {  # the bound window's rank, watchdog and controller logs on both nodes (TODO P0-7)
     local f rc=0
     for f in rank-0.log memwatch-0.log controller.log; do cap_log "$STATE/$f" || rc=1; done
+    # Bounded: a worker whose disk stalls must not hold the watchdog (ssh keepalives only prove the link).
     # shellcheck disable=SC2016  # expanded by the worker's shell
-    peer_probe /bin/bash -c 'for f in "$2/rank-1.log" "$2/memwatch-1.log"; do
+    timeout 60 "${SSH_IN[@]}" -n "$WORKER" /bin/bash -c 'for f in "$2/rank-1.log" "$2/memwatch-1.log"; do
         s=$(stat -c %s "$f" 2>/dev/null) || continue
         if [ "$s" -gt "$(( $1 << 20 ))" ]; then cp -f "$f" "$f.1" && truncate -s 0 "$f" || exit 1; fi
     done' _ "$LOG_CAP_MB" "$STATE" || rc=1
@@ -1132,25 +1173,32 @@ cap_logs() {  # the bound window's rank, watchdog and controller logs on both no
 }
 
 prune_node() {  # runs on each node: closed windows older than PRUNE_DAYS lose their logs; receipts stay
+    # PRUNE_CUR is the open window the head names (the worker has no windows/current), never pruned.
     set -euo pipefail
-    local d cur="" n=0 py=${DSV41_PY:-/usr/bin/python3}
-    if [[ -s $R/windows/current ]]; then cur=$(cat "$R/windows/current"); fi
-    while IFS= read -r -d '' d; do
-        [[ ${d##*/} != "$cur" && ! -e $d/pruned ]] || continue
+    local d n=0 rc=0 py=${DSV41_PY:-/usr/bin/python3} list
+    list=$(find "$R/windows" -mindepth 1 -maxdepth 1 -type d -name 'lil-*' -mtime "+$PRUNE_DAYS" -print)
+    while IFS= read -r d; do
+        [[ -n $d && ${d##*/} != "${PRUNE_CUR:-}" && ! -e $d/pruned ]] || continue
         if compgen -G "$d/memory-*.jsonl*" >/dev/null && [[ ! -s $d/memory-summary.json ]]; then
-            "$py" "$R/windows/.memwatch_report.py" --json "$d" > "$d/.memory-summary.tmp" \
-                && mv "$d/.memory-summary.tmp" "$d/memory-summary.json"
+            # The summary first: a window whose summary fails keeps its telemetry.
+            if ! "$py" "$R/windows/.memwatch_report.py" --json "$d" > "$d/.memory-summary.tmp" \
+                || ! "$py" -c 'import json, sys; json.load(open(sys.argv[1]))' "$d/.memory-summary.tmp"; then
+                printf '%s: no memory summary for %s; left as it is\n' "$(hostname)" "${d##*/}" >&2
+                rc=1; continue
+            fi
+            mv "$d/.memory-summary.tmp" "$d/memory-summary.json"
         fi
         rm -f "$d"/rank-*.log "$d"/rank-*.log.1 "$d"/memory-*.jsonl "$d"/memory-*.jsonl.1 "$d"/memwatch-*.log \
             "$d"/memwatch-*.log.1 "$d"/memwatch.py "$d"/download-*.log
         touch "$d/pruned"
         n=$((n + 1))
-    done < <(find "$R/windows" -mindepth 1 -maxdepth 1 -type d -name 'lil-*' -mtime "+$PRUNE_DAYS" -print0)
+    done <<<"$list"
     printf '%s: %s window(s) pruned\n' "$(hostname)" "$n"
+    return "$rc"
 }
 
 cmd_prune() {  # DAYS: on both nodes, the logs of closed windows older than DAYS (receipts and a memory summary stay)
-    local days=${1:-}
+    local days=${1:-} cur=""
     { [[ $days =~ ^[0-9]+$ ]] && (( days >= 7 )); } || die "prune takes a number of days, 7 or more"
     mkdir -p "$R/windows"
     lock_wait 60 || die "another controller command holds the window lock"  # no window opens meanwhile
@@ -1158,19 +1206,23 @@ cmd_prune() {  # DAYS: on both nodes, the logs of closed windows older than DAYS
     # shellcheck disable=SC2016  # expanded by the worker's shell
     peer_in /bin/bash -c 'cat > "$1.tmp" && mv "$1.tmp" "$1"' _ "$R/windows/.memwatch_report.py" \
         < "$KIT/memwatch_report.py" || die "cannot stage the report on the worker"
-    PRUNE_DAYS=$days local_fn prune_node || die "prune failed on the head"
-    { printf 'PRUNE_DAYS=%s\n' "$days"; fn_script prune_node; } | "${SSH_IN[@]}" "$WORKER" bash -s || die "prune failed on the worker"
+    if [[ -e $LABEL_FILE ]]; then cur=$(cat "$LABEL_FILE") || die "cannot read the open window"; fi
+    [[ -z $cur || $cur =~ ^lil-[0-9]{8}T[0-9]{6}Z$ ]] || die "the open window label is unreadable"
+    PRUNE_DAYS=$days PRUNE_CUR=$cur local_fn prune_node || die "prune failed on the head"
+    { printf 'PRUNE_DAYS=%s\nPRUNE_CUR=%s\n' "$days" "$cur"; fn_script prune_node; } \
+        | "${SSH_IN[@]}" "$WORKER" bash -s || die "prune failed on the worker"
 }
 
 cmd_attention() {  # [ack]: the lines a person must read, or acknowledge them all (TODO P0-6)
     case ${1:-} in
         '') if [[ -s $ATTN ]]; then cat "$ATTN"; else echo "nothing needs attention"; fi ;;
         ack) mkdir -p "$R/production" || die "cannot create $R/production"
-             tx_lock 60 || die "the production lock is busy"
              [[ -s $ATTN ]] || { echo "nothing to acknowledge"; return 0; }
-             # A rename first: writers open the file by name for each line, so a line written meanwhile is never lost.
-             { mv "$ATTN" "$ATTN.taking" && cat "$ATTN.taking" >> "$ATTN.acked" && rm "$ATTN.taking"; } \
-                 || die "could not acknowledge (see $ATTN.taking)"
+             # Under the writers' lock: archived, then emptied, with no line written in between.
+             ( exec 4>>"$ATTN.lock" && flock -w 10 4 && cat "$ATTN" >> "$ATTN.acked" && : > "$ATTN" ) \
+                 || die "could not acknowledge; nothing was removed"
+             # A fault the watchdog still sees is reported again at its next check, not hidden by the ack.
+             rm -f "$R/windows/watchdog.last"
              echo "acknowledged (kept in $ATTN.acked)" ;;
         *) die "attention takes no argument or ack" ;;
     esac

@@ -62,6 +62,12 @@ def test_attention_lines_are_kept_once_and_ordinary_lines_are_not(tmp_path):
         "ATTENTION: x", "watchdog: ATTENTION: worker gone", "recover: window w a person must look"]
 
 
+def test_acknowledging_lets_an_ongoing_watchdog_fault_show_again(tmp_path):
+    r = bash(tmp_path, 'wd_note "ATTENTION: worker gone"; cmd_attention ack; wd_note "ATTENTION: worker gone"; cmd_attention')
+    assert r.returncode == 0, r.stderr
+    assert r.stdout.rstrip().endswith("watchdog: ATTENTION: worker gone")
+
+
 def test_attention_never_fails_its_caller(tmp_path):
     r = bash(tmp_path, 'ATTN=/nonexistent/dir/attention; log "ATTENTION: still logged"; echo survived')
     assert r.returncode == 0 and "survived" in r.stdout and "ATTENTION: still logged" in r.stderr
@@ -82,42 +88,67 @@ REFUND = GNU + r"""
 LABEL=lil-20261230T000000Z; STATE=$R/windows/$LABEL; mkdir -p "$STATE"
 candidate_healthy() { [[ -z ${UNHEALTHY:-} ]]; }
 """
+# The auto-start reader of kit 17a03c0f, the rollback kit: Wave D's ledger must stay readable by it.
+LEGACY = r"""awk -v now="$(date +%s)" -v w=21600 '!/^[0-9]+$/ {c++; next} $1 + 0 > now - w {c++} END {print c + 0}' "$R/windows/auto-starts"
+"""
 
 
-def refund_setup(tmp_path, kept_ago, auto=True):
+def refund_setup(tmp_path, kept_ago, auto="second"):
     now = int(time.time())
+    first, second = now - 5000, now - 2500
     (tmp_path / "windows").mkdir(exist_ok=True)
-    (tmp_path / "windows" / "auto-starts").write_text(f"{now - 5000}\n{now - 2500}\n")
+    (tmp_path / "windows" / "auto-starts").write_text(f"{first}\n{second}\n")
     state = tmp_path / "windows" / "lil-20261230T000000Z"
     state.mkdir(parents=True)
-    for name in ("boot-id", "kept") + (("auto",) if auto else ()):
-        (state / name).touch()
-    age(state / "boot-id", 2400)  # fenced 100 s after the second start was reserved
+    (state / "kept").touch()
+    if auto is not None:  # the watchdog reservation the window was launched with; "" for a recovery start
+        (state / "auto").write_text({"second": f"{second}\n", "": "\n"}[auto])
     age(state / "kept", kept_ago)
-    return now
+    return first, second
 
 
 def test_a_kept_healthy_automatic_start_is_refunded_once(tmp_path):
-    now = refund_setup(tmp_path, kept_ago=1900)
-    r = bash(tmp_path, REFUND + 'refund_start; auto_starts; refund_start; auto_starts')
+    first, second = refund_setup(tmp_path, kept_ago=1900)
+    r = bash(tmp_path, REFUND + 'refund_start; auto_starts; refund_start; auto_starts; ' + LEGACY)
     assert r.returncode == 0, r.stderr
-    assert r.stdout.split() == ["1", "1"]  # only the older start still counts, and a second call changes nothing
-    assert (tmp_path / "windows" / "auto-starts").read_text().splitlines() == [f"{now - 5000}", f"{now - 2500} refunded"]
+    assert r.stdout.split() == ["1", "1", "1"]  # once only, and the rollback kit's reader agrees
+    assert (tmp_path / "windows" / "auto-starts").read_text().splitlines() == [str(first)]
+    assert (tmp_path / "windows" / "auto-starts.refunded").read_text().splitlines() == [str(second)]
     assert (tmp_path / "windows" / "lil-20261230T000000Z" / "refunded").exists()
 
 
-@pytest.mark.parametrize(("kept_ago", "auto", "env"), [(600, True, {}), (1900, False, {}), (1900, True, {"UNHEALTHY": "1"})])
-def test_no_refund_too_early_for_a_manual_window_or_while_unhealthy(tmp_path, kept_ago, auto, env):
+def test_a_refund_interrupted_before_its_marker_never_refunds_another_start(tmp_path):
+    first, second = refund_setup(tmp_path, kept_ago=1900)
+    # The ledger line went and the audit was written, then the marker failed: the retry takes nothing more.
+    (tmp_path / "windows" / "auto-starts").write_text(f"{first}\n")
+    (tmp_path / "windows" / "auto-starts.refunded").write_text(f"{second}\n")
+    r = bash(tmp_path, REFUND + 'refund_start; auto_starts')
+    assert r.returncode == 0 and r.stdout.strip() == "1", r.stderr
+    assert (tmp_path / "windows" / "auto-starts").read_text().splitlines() == [str(first)]
+
+
+@pytest.mark.parametrize(("kept_ago", "auto", "env", "unhealthy_ago"), [
+    (600, "second", {}, None),                  # kept for 10 min only
+    (1900, None, {}, None),                     # opened by hand
+    (1900, "", {}, None),                       # a recovery start: no watchdog reservation to give back
+    (1900, "second", {"UNHEALTHY": "1"}, None),  # unhealthy now
+    (1900, "second", {}, 600),                  # a failed health check 10 min ago restarts the clock
+])
+def test_no_refund_too_early_by_hand_for_recovery_or_while_unhealthy(tmp_path, kept_ago, auto, env, unhealthy_ago):
     refund_setup(tmp_path, kept_ago, auto)
+    if unhealthy_ago is not None:
+        bad = tmp_path / "windows" / "lil-20261230T000000Z" / "unhealthy"
+        bad.touch()
+        age(bad, unhealthy_ago)
     r = bash(tmp_path, REFUND + 'refund_start; auto_starts', **env)
-    assert r.returncode == 0 and r.stdout.strip() == "2"
+    assert r.returncode == 0 and r.stdout.strip() == "2", r.stderr
 
 
-def test_refunded_lines_do_not_count_but_malformed_ones_still_do(tmp_path):
-    now = int(time.time())
-    (tmp_path / "windows").mkdir()
-    (tmp_path / "windows" / "auto-starts").write_text(f"{now - 10} refunded\n{now - 20}\n{now - 30} refundedX\n")
-    assert bash(tmp_path, "auto_starts").stdout.strip() == "2"
+def test_the_watchdog_launch_carries_its_reservation_into_the_window(tmp_path):
+    r = bash(tmp_path, WD + "cmd_watchdog")
+    assert r.returncode == 0, r.stderr
+    ts = (tmp_path / "windows" / "auto-starts").read_text().split()[-1]
+    assert any(c.startswith("systemd-run") and f"--setenv=DSV41_START={ts}" in c for c in calls(tmp_path))
 
 
 def test_experiment_status_prints_the_start_budget_and_attention(tmp_path):
@@ -133,7 +164,7 @@ launch_close() { echo "close $1"; }
 present() { [[ " ${PRESENT:-} " == *" $1 "* ]]; }
 closing() { return 1; }
 lock_free() { return 0; }
-unit_state() { echo "${UNIT_STATE:-inactive}"; }
+unit_state() { case $2 in dsv41-lil-supervise.service) echo "${SUP_STATE:-inactive}" ;; *) echo "${UNIT_STATE:-inactive}" ;; esac; }
 ingress_sync() { :; }
 refund_start() { :; }
 cap_logs() { :; }
@@ -150,7 +181,11 @@ mkwin() { local s=$R/windows/lil-20261230T000000Z; mkdir -p "$s"; echo lil-20261
     ('mkwin; window_boot() { echo unknown; }', {}, "ATTENTION: cannot tell when window"),
     ('mkwin auto; window_boot() { echo this; }', {}, "close automatic-start-died"),
     ('mkwin; window_boot() { echo this; }', {}, "was opened by hand in this boot"),
-    ('mkwin kept; window_boot() { echo this; }', {"PRESENT": "dsv41-lil-supervise.service"}, "kept and supervised"),
+    ('mkwin kept; window_boot() { echo this; }', {"SUP_STATE": "active"}, "kept and supervised"),
+    ('mkwin kept; window_boot() { echo this; }; cap_logs() { return 1; }', {"SUP_STATE": "active"},
+     "kept and supervised: lil-20261230T000000Z; client gate inactive; ATTENTION: could not cap the logs"),
+    ('mkwin kept; window_boot() { echo this; }', {"SUP_STATE": "unknown"},
+     "ATTENTION: the state of the supervisor of lil-20261230T000000Z cannot be read"),
     ('mkwin kept; window_boot() { echo this; }', {}, "supervisor of lil-20261230T000000Z was down; restarted it"),
     ('', {"UNIT_STATE": "unknown"}, "ATTENTION: the state of dsv41-lil-serve.service cannot be read"),
     ('', {"PRESENT": "dsv41-lil-serve.service"}, "a serve is running"),
@@ -270,6 +305,28 @@ def test_memwatch_log_stays_bounded_over_a_simulated_week(tmp_path):
     assert old + new == list(range(old[0], new[-1] + 1))  # one monotonic sequence across the rotation
 
 
+def test_rotation_never_leaves_the_name_missing_and_survives_a_failed_fresh_file(tmp_path, monkeypatch):
+    mw = load("memwatch")
+    out = tmp_path / "memory-0.jsonl"
+    log = mw.RotatingLog(out, max_bytes=100)
+    real_replace = mw.os.replace
+    seen = []
+
+    def replace(src, dst):  # the moment the name changes hands, the old file must still be there
+        seen.append(Path(dst).exists())
+        real_replace(src, dst)
+
+    monkeypatch.setattr(mw.os, "replace", replace)
+    log.write("a" * 60 + "\n")
+    log.write("b" * 60 + "\n")  # past 100 bytes: rotates
+    assert seen == [True] and (tmp_path / "memory-0.jsonl.1").read_text() == "a" * 60 + "\n"
+    assert out.read_text() == "b" * 60 + "\n" and not (tmp_path / "memory-0.jsonl.new").exists()
+    monkeypatch.setattr(mw.os, "link", lambda *a: (_ for _ in ()).throw(OSError("no inodes")))
+    log.write("c" * 60 + "\n")  # rotation fails: the current file keeps every line
+    assert out.read_text() == "b" * 60 + "\n" + "c" * 60 + "\n"
+    assert not (tmp_path / "memory-0.jsonl.new").exists()
+
+
 def test_cap_log_keeps_one_copy_and_empties_the_log_in_place(tmp_path):
     log = tmp_path / "rank-0.log"
     log.write_bytes(b"x" * (3 << 20))
@@ -290,16 +347,35 @@ def test_prune_removes_old_logs_keeps_receipts_and_the_open_window(tmp_path):
         (d / "memory-0.jsonl").write_text(json.dumps({"seq": 0, "avail_gib": 9.0, "breach": None}) + "\n")
         (d / "identity.txt").write_text("id\n")
         (d / "bench-1.jsonl").write_text("{}\n")
-    (windows / "current").write_text("lil-20261202T000000Z\n")  # open: never pruned, however old
     (windows / ".memwatch_report.py").write_text((WINDOW / "memwatch_report.py").read_text())
     for label, days in (("lil-20261201T000000Z", 20), ("lil-20261202T000000Z", 20), ("lil-20261229T000000Z", 1)):
         age(windows / label, days * 86400)
-    r = bash(tmp_path, "PRUNE_DAYS=7 prune_node", DSV41_PY=sys.executable)
+    # Like the worker: no windows/current; the head names the open window, never pruned however old.
+    r = bash(tmp_path, "PRUNE_DAYS=7 PRUNE_CUR=lil-20261202T000000Z prune_node", DSV41_PY=sys.executable)
     assert r.returncode == 0, r.stderr
     old, fresh, current = (windows / n for n in ("lil-20261201T000000Z", "lil-20261229T000000Z", "lil-20261202T000000Z"))
     assert sorted(p.name for p in old.iterdir()) == ["bench-1.jsonl", "identity.txt", "memory-summary.json", "pruned"]
     assert json.loads((old / "memory-summary.json").read_text())[0]["lowest_gib"] == 9.0
     assert (fresh / "rank-0.log").exists() and (current / "rank-0.log").exists()
+
+
+def test_prune_keeps_the_telemetry_when_its_summary_fails(tmp_path):
+    d = tmp_path / "windows" / "lil-20261201T000000Z"
+    d.mkdir(parents=True)
+    (d / "memory-0.jsonl").write_text("{}\n")
+    age(d, 20 * 86400)
+    r = bash(tmp_path, "PRUNE_DAYS=7 prune_node", DSV41_PY="/usr/bin/false")
+    assert r.returncode != 0 and "no memory summary" in r.stderr
+    assert (d / "memory-0.jsonl").exists() and not (d / "pruned").exists()
+
+
+def test_cmd_prune_names_the_open_window_to_both_nodes(tmp_path):
+    body = ('echo lil-20261202T000000Z > "$LABEL_FILE"; touch "$KIT/memwatch_report.py"; peer_in() { cat >/dev/null; }\n'
+            'local_fn() { echo "head PRUNE_CUR=$PRUNE_CUR"; }\n'
+            'ssh() { grep -m1 PRUNE_CUR; }\ncmd_prune 7')
+    r = bash(tmp_path, body)
+    assert r.returncode == 0, r.stderr
+    assert "head PRUNE_CUR=lil-20261202T000000Z" in r.stdout and "PRUNE_CUR=lil-20261202T000000Z" in r.stdout.splitlines()[-1]
 
 
 def test_prune_needs_at_least_a_week(tmp_path):
@@ -342,21 +418,28 @@ def test_watchdog_argv_bounds_the_memory_log(tmp_path):
 # --- M-6: binary and config windows ----------------------------------------------------------------------
 
 INSTALL = r"""
-armed_kit() { cat "$R/state/armed" 2>/dev/null; }
 install_node() { call install_node; }
 peer_fn() { call peer_fn "$@"; }
+unit=$HOME/.config/systemd/user/dsv41-watchdog.service
+watchdog_unit_kit() { cat "$R/state/unitkit" 2>/dev/null || true; }
+systemctl() { case $* in *is-enabled*) cat "$R/state/enabled" 2>/dev/null ;; *show*) cat "$R/state/timer" 2>/dev/null || echo inactive ;; esac; }
+prod() { mkdir -p "${unit%/*}"; touch "$unit"; echo "$1" > "$R/state/unitkit"; echo "$2" > "$R/state/enabled"; echo "$3" > "$R/state/timer"; }
 """
 
 
 @pytest.mark.parametrize(("setup", "refused"), [
-    ('echo "$R/kit/other" > "$R/state/armed"', True),
-    ('echo "$R/kit/other" > "$R/state/armed"; touch "$EXP"', False),  # inside an experiment: P2-0's binary swaps
-    ('echo "$KIT" > "$R/state/armed"', False),
-    ('', False),                                                       # disarmed
+    ('prod "$R/kit/other" enabled active', True),
+    ('prod "$R/kit/other" enabled inactive', True),    # stopped for the night: still production's tree
+    ('prod "$R/kit/other" disabled unknown', True),    # the timer state cannot be read
+    ('prod "" enabled active', True),                  # the unit names no kit: unknown refuses
+    ('prod "$R/kit/other" disabled inactive', False),  # positively disarmed
+    ('prod "$R/kit/other" enabled active; touch "$EXP"', False),  # inside an experiment: P2-0's binary swaps
+    ('prod "$KIT" enabled active', False),
+    ('', False),                                       # a fresh cluster
 ])
 def test_install_of_another_kit_needs_an_experiment(tmp_path, setup, refused):
     r = bash(tmp_path, INSTALL + setup + "\ncmd_install")
-    assert ("install another kit only inside an experiment" in r.stderr) is refused
+    assert ("install another kit only inside an experiment" in r.stderr) is refused, r.stderr
     if not refused:
         assert "stage tokenizer.json" in r.stderr  # past the guard, stopped by the missing tokenizer
 
@@ -372,7 +455,9 @@ LABEL=lil-20261230T000000Z; S=$R/windows/$LABEL; mkdir -p "$S"; echo $LABEL > "$
 
 
 @pytest.mark.parametrize(("env", "offline"), [({}, True), ({"DSV41_AUTO": "1"}, True), ({"DSV41_ONLINE": "1"}, False),
-                                             ({"DSV41_ONLINE": "1", "DSV41_AUTO": "1"}, True)])
+                                             ({"DSV41_ONLINE": "1", "DSV41_AUTO": "1"}, True),
+                                             ({"DSV41_ONLINE": "0"}, True), ({"DSV41_ONLINE": "false"}, True),
+                                             ({"DSV41_ONLINE": "yes"}, True)])
 def test_every_start_resolves_offline_unless_a_manual_one_asks_to_download(tmp_path, env, offline):
     r = bash(tmp_path, DOWNLOAD + "cmd_download", **env)
     assert r.returncode == 0, r.stderr
@@ -390,12 +475,19 @@ def test_store_check_passes_unchanged_and_fails_on_any_difference(tmp_path):
 
 @LINUX
 def test_store_manifest_sees_a_new_core_file_and_a_trust_change(tmp_path):
-    body = ('mkdir -p "$R/cores/a"; echo x > "$R/cores/a/m"; echo t > "$R/trust.toml"; '
+    body = ('mkdir -p "$R/cores/a" "$R/hf"; echo x > "$R/cores/a/m"; echo t > "$R/trust.toml"; '
             'peer_fn() { local_fn "$@"; }; store_manifest > "$R/one"; echo y > "$R/cores/a/n"; store_manifest > "$R/two"; '
-            'echo u > "$R/trust.toml"; store_manifest > "$R/three"')
+            'echo u > "$R/trust.toml"; store_manifest > "$R/three"; mkdir "$R/hf/new"; store_manifest > "$R/four"')
     assert bash(tmp_path, body).returncode == 0
-    one, two, three = ((tmp_path / n).read_text() for n in ("one", "two", "three"))
-    assert one != two != three and "head cores-files 1" in one and "head cores-files 2" in two
+    one, two, three, four = ((tmp_path / n).read_text() for n in ("one", "two", "three", "four"))
+    assert len({one, two, three, four}) == 4  # a core file, the trust store and an empty hf/ folder all show
+    assert " entries 3\n" in one.splitlines(True)[3] and " entries 4\n" in two.splitlines(True)[3]
+
+
+@LINUX
+def test_store_manifest_fails_instead_of_printing_a_partial_manifest(tmp_path):
+    r = bash(tmp_path, 'mkdir -p "$R/hf"; peer_fn() { local_fn "$@"; }; store_manifest')  # no cores/
+    assert r.returncode != 0
 
 
 @pytest.mark.parametrize(("setup", "message"), [
@@ -406,6 +498,15 @@ def test_probe_refuses_while_anything_serves(tmp_path, setup, message):
     r = bash(tmp_path, "present() { return 1; }; flare_procs() { echo none; }\n" + setup + "\ncmd_probe")
     assert r.returncode == 1 and message in r.stderr
     assert not any("download" in c for c in calls(tmp_path))
+
+
+def test_probe_compares_the_store_even_when_a_rank_fails(tmp_path):
+    body = (r'present() { return 1; }; flare_procs() { echo none; }; sha256sum() { echo "$FLARE_EXE_SHA256  $1"; }'
+            '\npeer() { call peer "$@"; [[ $1 != sha256sum ]] || echo "$FLARE_EXE_SHA256  $2"; [[ $2 != download ]]; }'
+            '\nhere() { call here "$@"; [[ $2 != download ]] || touch "$R/changed"; }'
+            '\nstore_manifest() { [[ -e $R/changed ]] && echo after || echo before; }\ncmd_probe')
+    r = bash(tmp_path, body)
+    assert r.returncode == 1 and "changed the shared store (and rank 1 did not resolve offline" in r.stderr
 
 
 def test_probe_fails_when_the_offline_resolve_changes_the_store(tmp_path):

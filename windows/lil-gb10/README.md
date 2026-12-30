@@ -43,8 +43,9 @@ start it.
    - The separate `fence` and `download` commands are for attended work only: if `download` fails
      on its own, nothing closes the window until a person runs `window.sh abort` (or the dead-man timer).
    - Every download resolves offline from the prepared local core, manual ones too (TODO M-6), so a
-     candidate binary never downloads into the shared store. `DSV41_ONLINE=1` allows the first
-     download of a new revision by hand.
+     candidate binary never downloads into the shared store. The first download of a new revision is
+     a manual one with `DSV41_ONLINE=1` exactly (any other value stays offline), passed into the unit:
+     `systemd-run --user --collect --setenv=DSV41_ONLINE=1 --unit dsv41-lil-serve ... serve`.
 4. Receipts: `/home/nvidia/dsv41-flare/windows/<label>/` on the head (and the rank-1 and download
    logs on the worker). Copy them redacted into `receipts/` of the working folder.
 
@@ -133,7 +134,8 @@ first check at once.
   (6 h), counted in `windows/auto-starts`. A start is recorded before its unit is launched, and
   nothing launches if the record cannot be written; a failed launch still counts. Future and
   malformed lines count. When the budget is spent, the watchdog logs ATTENTION and starts again
-  only after the oldest start is more than 6 h old.
+  only after the oldest start is more than 6 h old. A start that served well is given back (start
+  refund, below).
 - **Logs:** `windows/watchdog.log` and the journal, one line per change of state.
 - **Stopping production on purpose:** `window.sh disarm`, then `window.sh restore`. Disarm waits for
   a running check, then takes the lock once. So an automatic start has either published its window
@@ -282,7 +284,7 @@ smoke test use 8002 directly. The Mac client tunnel forwards its local port to s
    next boot.
 4. It waits for a running check, then takes the window lock as a barrier against a start that was
    already queued.
-5. It closes the gate and restores (stops serving). Then it confirms that no serve, window or close
+5. It closes the gate and restores (stops serving). Then it confirms that no serve or close
    unit and no flare process is left on either node. It waits up to a minute for a close or dead-man
   restore that already fired, and for pending systemd jobs of the serving and gate units.
 
@@ -335,17 +337,24 @@ lost worker telemetry.
 - **Attention (TODO P0-6).** Every line that asks for a person (`ATTENTION`, "a person must look") from the
   controller, the watchdog check or the recovery is also appended to `production/attention`, once per
   repeat. `window.sh attention` prints them, `window.sh attention ack` moves them to
-  `production/attention.acked`. `bin/morning.sh` and `window.sh experiment status` show the count. An
-  unreadable unit state (a systemd fault) still blocks the watchdog, but now says so as an ATTENTION.
-- **Start refund (TODO P0-6).** An automatic start whose window stays kept and healthy for
-  `AUTO_START_REFUND_S` (30 min) stops counting against the start budget: its line in
-  `windows/auto-starts` becomes `<time> refunded`. Rehearsals and a good morning start no longer leave the
-  day without an automatic restart. `window.sh experiment status` prints the budget.
+  `production/attention.acked` (under a short lock the writers share, so no line is lost). A fault the
+  watchdog still sees is written again at its next check. `bin/morning.sh` shows the lines and
+  `window.sh experiment status` the count. An unreadable unit state (a systemd fault), the serve unit's or
+  the supervisor's, still blocks the watchdog, but now says so as an ATTENTION.
+- **Start refund (TODO P0-6).** The watchdog passes each start's record (its time in
+  `windows/auto-starts`) into the window it launches. When that window has been kept, supervised and free
+  of failed `/health` checks for `AUTO_START_REFUND_S` (30 min), and is healthy at the check, exactly that
+  record leaves the ledger and is written to `windows/auto-starts.refunded`. A recovery start carries no
+  record and refunds nothing. The ledger keeps the plain format of earlier kits, so a rollback kit reads
+  it unchanged. Rehearsals and a good morning start no longer leave the day without an automatic restart.
+  `window.sh experiment status` prints the budget.
 - **Bounded logs (TODO P0-7).** The memory watchdog rotates its own log past `MEMWATCH_MAX_MB` (64 MB; one
   old `.1` file is kept; about 16 MB a day), so no reader has to reopen anything. The watchdog check copies
   a rank, watchdog or controller log past `LOG_CAP_MB` (256 MB) to `<log>.1` and empties it in place (the
   writers append, so they continue at the new end). `window.sh prune DAYS` (7 or more) removes the logs of
-  closed windows older than that on both nodes; the receipts stay, with a `memory-summary.json`.
+  closed windows older than that on both nodes; the receipts stay, with a `memory-summary.json`. The head
+  names its open window to both nodes (the worker keeps no label), and a window whose summary cannot be
+  written keeps its logs. The rank logs are capped only from the watchdog check, the worker's within 60 s.
 - **Memory report (TODO P1-13b).** `memwatch_report.py WINDOW...` prints per window and node the lines,
   `would_fire` (and the worker's, forwarded to the head as `worker_would_fire`), warnings, breaches, the
   lowest available and raw MemAvailable, and the swap-out delta (`pswpout`, reset-aware). It reproduces
@@ -354,9 +363,12 @@ lost worker telemetry.
 - **Recovery restarts (TODO P0-1b).** The recovery unit is `Type=oneshot` with `Restart=on-failure`; for a
   oneshot unit a death by SIGTERM is a failure, so it restarts (checked on spark1, systemd 255). Adding
   `RestartForceExitStatus=` would make systemd 255 refuse to load the unit, so the kit never sets it.
-- **The shared store (TODO M-6).** `config.toml`, `trust.toml`, `cores/` and `hf/` are shared by every kit.
-  Outside an experiment, only the armed kit may `install`. `window.sh store` prints a manifest of the store
-  on both nodes and `window.sh store check FILE` compares it with an earlier one. `window.sh probe`, with
+- **The shared store (TODO M-6).** `config.toml`, `trust.toml`, `lil-publisher.json`, `cores/` and `hf/` are
+  shared by every kit. Outside an experiment, `install` is allowed only to the kit the production watchdog
+  unit runs, or to any kit on a fresh cluster or after `window.sh disarm`; a timer merely stopped for the night,
+  or a state that cannot be read, refuses. `window.sh store` prints a manifest on both nodes: the three
+  files' digests, and the name, type, size and time of every entry under `cores/` and `hf/` (no content
+  hashes: 192 GiB). `window.sh store check FILE` compares it with an earlier one. `window.sh probe`, with
   serving stopped, resolves both ranks' cores offline with this kit's binary and fails if the store
   changed. A binary window snapshots the store before it starts and checks it after every leg and after
   the recovery.
@@ -415,8 +427,9 @@ publisher's), this recipe comes within 3% of the card's code, eight-request and 
     `flare_swapped_requests` 0);
   - G4: the full speed-smoke matrix, every length at every concurrency, with no rows skipped.
     `bench.py` exits non-zero when any row was skipped.
-- **Rollback:** `MEMORY_LIMIT=-12G` (window 1), or `window.sh restore` for GLM T.
-- **Order:** `window.sh restore` closes window 1, returns GLM T and records G5 for window 1. Then
+- **Rollback (historical, 2026-12-26; GLM T is retired, see the top of this file):** `MEMORY_LIMIT=-12G`
+  (window 1), or `window.sh restore` for GLM T.
+- **Order (historical):** `window.sh restore` closed window 1, returned GLM T and recorded G5 for window 1. Then
   `serve` opens window 2: fence, download (from cache), start, identity, smoke, keep, bench.
 
 ## Abort and rollback
@@ -432,7 +445,7 @@ publisher's), this recipe comes within 3% of the card's code, eight-request and 
   nothing.
 - **Memory breach:** the watchdog on the affected node kills its own rank at once, with no lock and
   no ssh. The head then queues the abort.
-- **Restore** waits for the lock (it is never bypassed) and stops the window unit. It then:
+- **Restore** waits for the lock (it is never bypassed). It then:
   - stops the downloads and both ranks;
   - requires the candidate to be positively gone on both nodes. If that cannot be shown, it starts
     nothing, writes `restore-incomplete` and exits non-zero;

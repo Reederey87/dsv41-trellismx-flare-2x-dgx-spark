@@ -81,14 +81,33 @@ class RotatingLog:
             self.handle = self.path.open("a")
             self.size = self.handle.tell()
         if self.max_bytes and self.size > 0 and self.size + len(line) > self.max_bytes:
-            self.handle.close()
-            self.handle = None
-            os.replace(self.path, self.path.with_name(self.path.name + ".1"))
-            self.handle = self.path.open("a")
-            self.size = 0
+            self.rotate()
         self.handle.write(line)
         self.handle.flush()
         self.size += len(line)
+
+
+    def rotate(self):
+        """The path never goes missing: the old file is linked as .1, then a fresh file replaces the name in one
+        rename. Readers that follow the name (tail -F) move on; if the fresh file cannot be made, the old one
+        keeps growing and rotation is tried again at the next line."""
+        fresh = self.path.with_name(self.path.name + ".new")
+        old = self.path.with_name(self.path.name + ".1")
+        try:
+            fresh.unlink(missing_ok=True)
+            handle = fresh.open("a")
+        except OSError:
+            return
+        try:
+            old.unlink(missing_ok=True)
+            os.link(self.path, old)
+            os.replace(fresh, self.path)
+        except OSError:
+            handle.close()
+            fresh.unlink(missing_ok=True)
+            return
+        self.handle.close()
+        self.handle, self.size = handle, 0
 
 
 def psi(text):

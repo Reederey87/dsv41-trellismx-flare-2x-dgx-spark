@@ -282,7 +282,7 @@ def test_reserve_start_repairs_an_unterminated_line(tmp_path):
     now = int(time.time())
     (tmp_path / "windows").mkdir()
     (tmp_path / "windows" / "auto-starts").write_text(f"{now - 10}")  # no newline
-    r = ledger_fn(tmp_path, "reserve_start && auto_starts")
+    r = ledger_fn(tmp_path, "reserve_start >/dev/null && auto_starts")
     assert r.returncode == 0 and r.stdout.strip() == "2"
     assert (tmp_path / "windows" / "auto-starts").read_text().count("\n") == 2
 
