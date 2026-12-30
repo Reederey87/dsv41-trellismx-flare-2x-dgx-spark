@@ -22,10 +22,27 @@ from pathlib import Path
 from spec_metrics import counter_delta, metric_sum, parse_counters, parse_per_position, per_position_delta
 
 SAMPLERS = {"deepseek": 1.0, "glm": 0.95}  # top_p at temperature 1.0: DeepSeek's recommended, the GLM-era receipts
+# Six kinds of text, after SPEED-Bench's categories: acceptance follows the text, so the gate needs many sequences
+# of varied content (window 1, 12-30). Every sequence of a cell also carries its own session nonce.
+EDIT_SOURCE = """def f(d, k, x=None):
+    r = []
+    for i in d:
+        if i.get(k) != None:
+            if x == None or i[k] > x:
+                r.append(i)
+    r.sort(key=lambda i: i[k])
+    return r"""
 TASKS = (("prose", "Write a detailed account of a voyage across the Pacific Ocean."),
          ("code", "Write a Python LRU cache with tests and explain its complexity."),
          ("structured", ("Return only a JSON array of twelve fictional ships, each with name, home port, "
-                         "tonnage, crew size, year built and a list of three ports of call.")))
+                         "tonnage, crew size, year built and a list of three ports of call.")),
+         ("math", ("Solve step by step: a ferry leaves port at 07:40 at 18 knots; a second ferry leaves the same "
+                   "port at 08:25 at 23 knots on the same route. When, and how far out, does the second catch the "
+                   "first? Check the answer.")),
+         ("explain", ("Explain to a new engineer how TCP congestion control works: slow start, congestion "
+                      "avoidance, fast retransmit and fast recovery, with a worked example.")),
+         ("edit", ("Rewrite this Python function with type hints, a docstring and clear names, keeping its "
+                   "behaviour, then show the full new version:\n\n" + EDIT_SOURCE)))
 GPU_QUERY = "clocks.sm,clocks.mem,temperature.gpu,power.draw,clocks_throttle_reasons.active"
 
 
