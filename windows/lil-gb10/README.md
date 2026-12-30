@@ -415,7 +415,7 @@ lost worker telemetry.
   acceptance 1.3% and step 1.2% (7 df, pooled over five receipts of 12-26/27 and the four blocks of window 1);
   decode_c1 1.4%, a projection from 6-9 batch-1 sequences per block to 48. None of these is a calibration of the
   six-task bench yet: the first window run with it calibrates it, and each later A/A calibration replaces the
-  registered noise before the next spec is frozen. The pair variance pools the registered value with this
+  registered noise and its degrees of freedom (four blocks give 3) before the next spec is frozen. The pair variance pools the registered value with this
   session's spread, and the one-sided 90% bounds use Student t with both sets of degrees of freedom. This is
   exact only when the session's noise equals the registered noise. **PASS** when the lower bound is above minus
   the margin, **REGRESSION** when the upper bound is below it, else **INCONCLUSIVE**, which blocks adoption. A
@@ -432,7 +432,8 @@ lost worker telemetry.
   | decode_c1 | 78% | not measured | 8% / 16% / 21% |
   | acceptance | 83% | 84% (1.24%) | 8% / 16% / 21% |
 
-  All four together pass an unchanged arm only about 40% of the time at the registered noise, so a quiet
+  All four together pass an unchanged arm about 40% of the time at the registered noise if their errors were
+  independent (they share requests, so the real figure is open until calibrated), so a quiet
   arm is often INCONCLUSIVE until the six-task calibration (twice the decode sequences) registers its real
   noise. A session noisier than registered lets a true loss through more often, as the last column shows; that
   is why the noise is recalibrated on the frozen workload. `--inject decode=-0.03` scales arm B's score (a

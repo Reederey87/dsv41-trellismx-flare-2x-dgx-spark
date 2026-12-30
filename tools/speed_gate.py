@@ -57,7 +57,7 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
-SCHEMA = 2
+SCHEMA = 3  # 3: decode_c1 gated, step_c1 reported only; a schema-2 spec gates no batch-1 decode
 DEFAULT_SPEC = {
     "schema": SCHEMA,
     # The arm order, one restart (window) per block, fixed before the first restart: an INCONCLUSIVE result is
@@ -87,7 +87,8 @@ DEFAULT_SPEC = {
     "strata": {"decode": ["task", "concurrency"], "acceptance": ["task", "concurrency"]},
     "rationale": {
         "decode": "3%: the largest per-request decode loss an agent user would not notice in a session; an observed "
-                  "effect at the margin cannot pass, and a true loss at the margin passes with probability below alpha",
+                  "effect at the margin cannot pass, and a true loss at the margin passes with probability alpha "
+                  "only when the session's noise equals the registered noise (more often when it is larger)",
         "prefill": "2%: cold prefill is rare in agent traffic (97.8% prefix reuse) but sets time to first token for "
                    "a new session; 2% of a 128K prefill is under half a second",
         "acceptance": "3%: at batch 1 decode speed moves about in proportion to acceptance length, so the decode "
@@ -97,7 +98,8 @@ DEFAULT_SPEC = {
         "scores": "window 1 (12-30): per-cell scores weighted to concurrency 1 rest on 9 sequences and moved 2-3% "
                   "between identical servers; every-sequence and token-pooled scores moved 0.5-1.3%",
         "floor": "no margin is tighter than 0.5%, the boot-to-boot floor",
-        "alpha": "one-sided 90%: an unchanged arm passes most of the time and a measured loss at the margin cannot",
+        "alpha": "one-sided 90% per endpoint; a measured loss at the margin cannot pass. Per-endpoint power for an "
+                 "unchanged arm is in the README; the whole gate passes less often than any one endpoint",
     },
 }
 
@@ -191,7 +193,7 @@ def counters(record: dict) -> dict | None:
     if not all(count(v) and float(v).is_integer() for v in values.values()):
         return None
     if not (values["drafts"] > 0 and values["accepted"] <= values["draft_tokens"]
-            and values["drafts"] <= values["rounds"]):
+            and values["drafts"] <= values["draft_tokens"] and values["drafts"] <= values["rounds"]):
         return None
     derived = record.get("acceptance_length")
     if not positive(derived) or not math.isclose(derived, 1 + values["accepted"] / values["drafts"], rel_tol=1e-9):
@@ -395,6 +397,8 @@ def effect_only(spec, name, cells, pair_index, scale):
     if any(s is None for s in scores):
         return {"verdict": "-", "why": "a block has a missing, partial or non-positive value"}
     scores = [s * scale[i] for i, s in enumerate(scores)]
+    if not all(positive(s) for s in scores):
+        return {"verdict": "-", "why": "a scaled score is not positive"}
     per_pair = [math.log(scores[ib] / scores[ia]) for ia, ib in pair_index]
     pct = lambda x: round(100 * (math.exp(x) - 1), 2)
     return {"verdict": "-", "effect_pct": pct(sum(per_pair) / len(per_pair)), "per_pair_pct": [pct(d) for d in per_pair]}

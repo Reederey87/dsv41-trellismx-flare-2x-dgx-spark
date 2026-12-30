@@ -198,14 +198,24 @@ def test_a_missing_metric_is_inconclusive(tmp_path):
     {"speculative_delta": True}, {"speculative_delta": "err"}, {"speculative_delta": []},
     {"acceptance_length": None}, {"acceptance_length": True}, {"acceptance_length": float("nan")},
     {"acceptance_length": 9.0},  # disagrees with the counters
-    {"speculative_delta": {"accepted": 900.0, "drafts": 100.0, "rounds": 100.0, "draft_tokens": 700.0}},  # > tokens
-    {"speculative_delta": {"accepted": 10.0, "drafts": 100.0, "rounds": 90.0, "draft_tokens": 700.0}},  # > rounds
-    {"speculative_delta": {"accepted": 10.5, "drafts": 100.0, "rounds": 100.0, "draft_tokens": 700.0}},
-    {"speculative_delta": {"accepted": 10.0, "drafts": 100.0, "rounds": 100.0}},  # no draft_tokens
-    {"speculative_delta": {"accepted": True, "drafts": 100.0, "rounds": 100.0, "draft_tokens": 700.0}},
-    {"speculative_delta": {"accepted": 10.0, "drafts": 0.0, "rounds": 100.0, "draft_tokens": 700.0}},
+    # each fault below keeps acceptance_length equal to 1 + accepted / drafts, so only that one invariant trips
+    {"speculative_delta": {"accepted": 800.0, "drafts": 100.0, "rounds": 100.0, "draft_tokens": 700.0},
+     "acceptance_length": 9.0},  # more accepted than proposed
+    {"speculative_delta": {"accepted": 10.0, "drafts": 100.0, "rounds": 90.0, "draft_tokens": 700.0},
+     "acceptance_length": 1.1},  # more draft rounds than rounds
+    {"speculative_delta": {"accepted": 0.0, "drafts": 5.0, "rounds": 5.0, "draft_tokens": 0.0},
+     "acceptance_length": 1.0},  # draft rounds that proposed no token
+    {"speculative_delta": {"accepted": 10.5, "drafts": 100.0, "rounds": 100.0, "draft_tokens": 700.0},
+     "acceptance_length": 1.105},  # not a whole count
+    {"speculative_delta": {"accepted": 10.0, "drafts": 100.0, "rounds": 100.0}, "acceptance_length": 1.1},
+    {"speculative_delta": {"accepted": True, "drafts": 100.0, "rounds": 100.0, "draft_tokens": 700.0},
+     "acceptance_length": 1.01},
+    {"speculative_delta": {"accepted": 10.0, "drafts": 0.0, "rounds": 100.0, "draft_tokens": 700.0},
+     "acceptance_length": 1.1},
 ])
 def test_counters_that_disagree_or_are_not_counts_make_acceptance_inconclusive(tmp_path, change):
+    row = dict(decode_row("code", 0, 1, 40.0, 2.5, 20.0), **change)
+    assert gate.counters(row) is None, change
     blocks = abba(tmp_path)
     def corrupt(rows):
         first = next(i for i, r in enumerate(rows) if r.get("kind") == "decode")
@@ -225,6 +235,18 @@ def test_a_bad_decode_time_makes_the_step_rate_inconclusive(tmp_path, span):
         return rows
     edit(blocks[2][1], bad)
     assert gate.verdict(gate.DEFAULT_SPEC, blocks)["endpoints"]["step_c1"]["verdict"] == "INCONCLUSIVE"
+
+
+def test_an_old_schema_two_spec_without_batch_one_decode_is_refused():
+    old = dict(gate.DEFAULT_SPEC, schema=2)
+    with pytest.raises(ValueError, match="schema"):
+        gate.check_spec(old)
+
+
+def test_a_direct_inject_that_zeroes_a_score_is_inconclusive_not_a_crash(tmp_path):
+    result = gate.verdict(gate.DEFAULT_SPEC, abba(tmp_path), {"decode": -1.0})
+    assert result["endpoints"]["decode"]["verdict"] == "INCONCLUSIVE" and result["overall"] == "INCONCLUSIVE"
+    assert all(e["verdict"] == "-" for e in result["strata"].values())
 
 
 def test_zero_accepted_drafts_is_a_valid_acceptance_of_one():
@@ -271,6 +293,10 @@ def test_a_malformed_or_old_spec_is_refused(change, message):
         gate.check_spec(dict(gate.DEFAULT_SPEC, **change))
 
 
+def test_fewer_batch_one_reps_than_reps_is_inconclusive(tmp_path):
+    assert "c1_reps is not a count of at least reps" in why(gate.verdict(gate.DEFAULT_SPEC, abba(tmp_path, c1_reps=1)))
+
+
 @pytest.mark.parametrize("arms", ["A", "AB", "ABB", "ABA", "ABBAA"])
 def test_an_incomplete_or_unbalanced_window_is_inconclusive_not_a_crash(tmp_path, arms):
     rng = random.Random(5)
@@ -306,8 +332,7 @@ def drop(kind, rep=None, first_only=True):
 @pytest.mark.parametrize(("change", "message"), [
     (drop("decode"), "full registered matrix"),
     (lambda rows: [r for r in rows if not (r.get("kind") == "decode" and r["rep"] == 4)], "full registered matrix"),
-    (lambda rows: [dict(r, manifest=dict(r["manifest"], c1_reps=1)) if "manifest" in r else r for r in rows],
-     "c1_reps"),
+
     (drop("prefill", rep=2, first_only=False), "full registered matrix"),
     (lambda rows: [rows[0], dict(rows[1], skipped="above the server cap"), *rows[2:]], "skipped"),
     (lambda rows: rows + [rows[1]], "recorded twice"),
@@ -396,10 +421,10 @@ def test_block_scores_and_bounds_are_the_registered_arithmetic():
 
 
 def test_acceptance_is_token_weighted_and_step_rate_is_rounds_per_decode_second():
-    a = {"rates": [10.0], "span": 10.0, "accepted": 300.0, "drafts": 100.0, "rounds": 100.0}
-    b = {"rates": [40.0, 40.0], "span": 30.0, "accepted": 100.0, "drafts": 300.0, "rounds": 300.0}
+    a = {"rates": [10.0], "span": 10.0, "accepted": 300.0, "drafts": 100.0, "rounds": 100.0}  # 10 rounds/s
+    b = {"rates": [40.0, 40.0], "span": 10.0, "accepted": 100.0, "drafts": 300.0, "rounds": 300.0}  # 30 rounds/s
     assert gate.pooled([a, b]) == pytest.approx(1 + 400 / 400)  # not the mean of 4.0 and 1.33
-    assert gate.round_rate([a, b]) == pytest.approx(400 / 40)
+    assert gate.round_rate([a, b]) == pytest.approx(400 / 20)  # not the mean of 10 and 30
     assert gate.sequences([a, b]) == pytest.approx(math.exp((math.log(10) + 2 * math.log(40)) / 3))
     for broken in ({"accepted": True}, {"drafts": 0}, {"accepted": -1.0}, {"accepted": None}):
         assert gate.pooled([a, dict(b, **broken)]) is None, broken
