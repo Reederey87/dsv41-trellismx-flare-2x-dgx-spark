@@ -70,8 +70,8 @@ DEFAULT_SPEC = {
     # five full receipts of 12-26/27 (200 tokens) and the four blocks of window 1 on 12-30 (512 tokens, identical
     # serving argv), 7 degrees of freedom, rounded up. decode_c1: a projection, 3.23% at 6-9 batch-1 sequences per
     # block (7 df) scaled to the bench's 48 (6 tasks x 8 reps). prefill: window 1 measured 0.48% (3 df); the
-    # older 1.1% is kept as the larger. None of these is a calibration of the six-task workload: replace them
-    # with its A/A calibration before freezing a spec that decides an engine change.
+    # older 1.1% is kept as the larger. Window 1b's six-task A/A calibration (4 blocks, 3 df) came out at or under
+    # every value here, and its pre-registered rule kept the larger value with its own df, so these stand.
     "endpoints": {
         "prefill": {"score": "cells", "margin_pct": 2.0, "noise_pct": 1.1, "noise_df": 3, "gated": True},
         "decode": {"score": "sequences", "margin_pct": 3.0, "noise_pct": 0.6, "noise_df": 7, "gated": True},
