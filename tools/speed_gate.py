@@ -7,7 +7,8 @@
 Design (pre-registered in the spec, never tuned on the data it judges):
 - Each bench file is one restart block of one arm (A = control, B = treatment), run in the registered order
   (A B B A), so a linear drift over the session cancels in the pairs (A1, B1) and (A2, B2). Before any number
-  is looked at, the blocks must be that order, distinct receipts from distinct windows, with the same workload
+  is looked at, the blocks must be exactly that order (no extension: a longer design is registered as such),
+  distinct receipts from distinct windows and server starts, with the same workload
   manifest, the same cells and reps and the same prompts; every cell complete (no skipped row, exactly C
   positive values) and checked for foreign requests. Anything else is INCONCLUSIVE.
 - A cell is one row of the matrix (prefill length x concurrency; decode task x sampler x concurrency). Its value
@@ -20,7 +21,8 @@ Design (pre-registered in the spec, never tuned on the data it judges):
   calibration. A resampled interval over two pairs was far too narrow (an injected 3% loss passed), so the
   half-width of the one-sided bounds is the larger of t(noise_df) * sqrt(2 sigma^2 / n) (registered noise) and
   t(n - 1) * s / sqrt(n) (this session's spread s of the pair differences), Student quantiles at 1 - alpha, as
-  arXiv 2610.23700 recommends for n <= 3 instead of a bootstrap.
+  arXiv 2610.23700 recommends for n <= 3 instead of a bootstrap. alpha is a nominal upper bound: with two
+  pairs and the registered noise, a true loss at the margin passes about 3% of the time (simulated).
 - Verdict per endpoint, against its maximum tolerated regression m (never tighter than 0.5%):
     PASS          lower bound > -m      (non-inferior)
     REGRESSION    upper bound < -m      (a robust regression)
@@ -37,6 +39,7 @@ import argparse
 import hashlib
 import json
 import math
+import re
 import statistics
 import sys
 from collections import defaultdict
@@ -70,13 +73,14 @@ DEFAULT_SPEC = {
         "acceptance": "3%: at batch 1 decode speed moves about in proportion to acceptance length, so the decode "
                       "bound applies",
         "floor": "no margin is tighter than 0.5%, the boot-to-boot floor",
-        "alpha": "one-sided 90%: with ABBA and the registered noise an unchanged arm passes, and a loss at the "
-                 "margin cannot; a tighter alpha leaves acceptance inconclusive without more blocks",
+        "alpha": "one-sided 90%: with ABBA and the registered noise an unchanged arm passes and a measured loss "
+                 "at the margin cannot; a tighter alpha leaves acceptance inconclusive without more blocks",
     },
 }
 
 
-# One-sided Student t quantiles at 0.90 and 0.95 for 1-30 degrees of freedom; the normal quantile beyond.
+# One-sided Student t quantiles at 0.90 and 0.95 for 1-30 degrees of freedom; beyond 30 the df-30 value, which
+# is slightly wider than the true quantile (conservative).
 T_QUANTILE = {0.10: (3.078, 1.886, 1.638, 1.533, 1.476, 1.440, 1.415, 1.397, 1.383, 1.372, 1.363, 1.356, 1.350,
                      1.345, 1.341, 1.337, 1.333, 1.330, 1.328, 1.325, 1.323, 1.321, 1.319, 1.318, 1.316, 1.315,
                      1.314, 1.313, 1.311, 1.310),
@@ -86,9 +90,7 @@ T_QUANTILE = {0.10: (3.078, 1.886, 1.638, 1.533, 1.476, 1.440, 1.415, 1.397, 1.3
 
 
 def t_quantile(alpha: float, df: int) -> float:
-    if df <= len(T_QUANTILE[alpha]):
-        return T_QUANTILE[alpha][df - 1]
-    return statistics.NormalDist().inv_cdf(1 - alpha)
+    return T_QUANTILE[alpha][min(df, len(T_QUANTILE[alpha])) - 1]
 
 
 def canonical(spec: dict) -> bytes:
@@ -120,16 +122,21 @@ def check_spec(spec: dict) -> None:
 # --- reading receipts ---------------------------------------------------------------------------------
 
 # Manifest fields that define the workload: every block of one verdict must carry the same values.
+SHA256 = re.compile(r"[0-9a-f]{64}")
 WORKLOAD = ("schema", "engine", "seed", "model", "tokenizer_sha256", "temperature", "top_p", "reps", "decode_budget",
             "warmup", "tasks", "max_model_len", "lengths", "concurrency")
 METRIC = {"prefill": "prefill_tok_s", "decode": "decode_tok_s"}
 
 
+def positive(value) -> bool:
+    """A finite number above zero; never a boolean (True == 1 in Python)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0
+
+
 def request_mean(requests, key, concurrency):
     """The mean over a cell's requests, or None unless there are exactly `concurrency` positive finite values."""
     values = [r.get(key) for r in requests]
-    if len(values) != concurrency or not all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0
-                                             for v in values):
+    if len(values) != concurrency or not all(positive(v) for v in values):
         return None
     return sum(values) / len(values)
 
@@ -158,12 +165,16 @@ def read_block(path: Path) -> dict:
         if rep in block["values"][kind][cell]:
             block["failed"].append(f"{where}: recorded twice")
             continue
-        foreign = record.get("foreign_requests", "absent")
-        if foreign != 0:
-            block["failed"].append(f"{where}: " + (f"{foreign} foreign request(s)" if isinstance(foreign, int)
-                                                    else "contamination not checked"))
+        foreign = record.get("foreign_requests")
+        if type(foreign) is not int:  # None, absent, a boolean or text: the count was not taken
+            block["failed"].append(f"{where}: contamination not checked")
+        elif foreign != 0:
+            block["failed"].append(f"{where}: {foreign} foreign request(s)")
         requests = record.get("requests") or []
-        block["inputs"][(cell, rep)] = sorted(str(r.get("input_sha256")) for r in requests)
+        hashes = [r.get("input_sha256") for r in requests]
+        if not all(isinstance(h, str) and SHA256.fullmatch(h) for h in hashes):
+            block["failed"].append(f"{where}: a request has no prompt sha256")
+        block["inputs"][(cell, rep)] = sorted(map(str, hashes))
         block["context"][cell].append(record.get("context"))
         block["values"][kind][cell][rep] = request_mean(requests, METRIC[kind], conc)
         if kind == "decode":
@@ -183,7 +194,7 @@ def block_score(spec: dict, cells: dict) -> float | None:
     total = acc = 0.0
     for cell, reps in sorted(cells.items()):
         values = list(reps.values())
-        if not values or any(not isinstance(v, (int, float)) or not v > 0 for v in values):
+        if not values or not all(positive(v) for v in values):
             return None
         w = weight(spec, cell)
         total += w
@@ -196,13 +207,14 @@ def block_score(spec: dict, cells: dict) -> float | None:
 def design_problem(spec: dict, blocks: list[tuple[str, str]], read: list[dict]) -> str | None:
     """Why these blocks are not one registered experiment, or None."""
     arms = "".join(arm for arm, _ in blocks)
-    if arms != spec["design"] * (len(arms) // len(spec["design"])) or len(arms) < len(spec["design"]):
-        return f"arm order {arms} is not the registered {spec['design']} (repeated)"
+    if arms != spec["design"]:
+        return f"arm order {arms} is not the registered {spec['design']}"
     if len({b["digest"] for b in read}) != len(read):
         return "the same receipt is given twice"
-    windows = [b["manifest"].get("window") for b in read]
-    if None in windows or len(set(windows)) != len(windows):
-        return "each block must come from its own window (restart): manifest window labels missing or repeated"
+    for key in ("window", "server_start"):
+        seen = [b["manifest"].get(key) for b in read]
+        if None in seen or len(set(seen)) != len(seen):
+            return f"each block must come from its own restart: manifest {key} missing or repeated"
     for key in WORKLOAD:
         if len({json.dumps(b["manifest"].get(key), sort_keys=True) for b in read}) != 1:
             return f"the workload differs between blocks ({key})"

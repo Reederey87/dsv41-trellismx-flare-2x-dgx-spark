@@ -64,7 +64,8 @@ SHIP = {"type": "object", "properties": {"name": {"type": "string"}, "crew": {"t
                                          "ports": {"type": "array", "items": {"type": "string"}, "minItems": 3,
                                                    "maxItems": 3}},
         "required": ["name", "crew", "ports"], "additionalProperties": False}
-MINUS_SEVEN = re.compile(r"(?<![\d.])(-|\u2212|minus )\s?(7|seven)(?![\d.])", re.IGNORECASE)
+# -7, -7.0, a Unicode minus or "minus seven", then sentence punctuation is fine but no further digits (-7.5, -70).
+MINUS_SEVEN = re.compile(r"(?<![\d.])(?:-|\u2212|minus\s)\s?(?:7(?:\.0+)?|seven)(?!\.?\d)", re.IGNORECASE)
 
 
 def conforms(value, schema):
@@ -102,8 +103,8 @@ def dsml_checks(base, model, think=False):
         out = []
         for c in message(reply).get("tool_calls") or []:
             name = (c.get("function") or {}).get("name")
-            if c.get("type", "function") != "function" or name not in offered:
-                raise ValueError(f"a call to {name!r}, which was not offered")
+            if c.get("type") != "function" or not c.get("id") or name not in offered:
+                raise ValueError(f"call {c!r}: not a typed function call with an id to an offered tool")
             arguments = json.loads(c["function"].get("arguments") or "null")
             if not conforms(arguments, declared[name]):
                 raise ValueError(f"{name} arguments {arguments!r} do not match its schema")

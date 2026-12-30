@@ -378,7 +378,11 @@ lost worker telemetry.
 - **Bench.** `window.sh bench` runs the AGENTS.md matrix: cold prefill 8K to 128K and decode of three tasks
   (prose, code, structured JSON) at concurrency 1, 2, 4 and 8, three reps, a 512-token decode budget and
   DeepSeek's sampler (temperature 1.0, top_p 1.0). `--sampler glm` uses the older receipts' top_p 0.95
-  instead, and `--sampler both` runs each decode cell with both. A full warm-up runs every prefill shape and speculative batch size once first. Each cell records
+  instead, and `--sampler both` runs each decode cell with both. Those two options and `--warmup basic|full`
+  are the only ones `window.sh bench` passes on; the target, matrix, output and window label are the kit's.
+  A full warm-up runs every prefill shape and speculative batch size once first. Each receipt names its window
+  and the start of the server it measured (boot id and process start), so two receipts of one server can never
+  count as two restarts. Each cell records
   the head's and the worker's GPU clocks, temperature, power, throttle reasons and MemAvailable; the requests
   that nobody in the bench sent (`flare_http_requests_total` moved by more than the cell's own requests); the
   run-local acceptance length and draft acceptance rate; and the GPU time per speculative round.
@@ -389,19 +393,22 @@ lost worker telemetry.
   (A2, B2) of log(B / A) of a weighted geometric mean over cells (concurrency 1 weighs most, like the live
   traffic). **Noise** is registered in the spec: the block-to-block standard deviation of a score between
   restarts of the same recipe (prefill 1.1%, decode 1.4%, acceptance 1.9% over six receipts of 12-26 and
-  12-27). The standard error is the larger of that and the spread the pairs show, so two pairs that happen
-  to agree cannot narrow it. With one-sided 90% bounds (Student t, with the degrees of freedom of the noise
-  used): **PASS** when the lower bound is above minus the margin (prefill 2%, decode 3%, acceptance 3%),
-  **REGRESSION** when the upper bound is below it, else **INCONCLUSIVE**, which blocks adoption. A measured
-  effect at the margin can never pass; a true loss at the margin passes about one time in ten (alpha 0.10)
-  when the noise is as registered. `--inject decode=-0.03` shows the first. The block order is part of the
-  spec and is not extended after the numbers: an INCONCLUSIVE arm is not adopted, and a retry is a new window
-  with a new spec. The verdict refuses receipts that do not match the design: a cell, rep or request missing,
-  a request from outside the bench or a cell where that was not checked, a changed workload or prompt, a
-  repeated or reordered block, or a spec whose sha256 differs from the one recorded. With the registered noise
-  and one A B B A, an arm passes when its measured effect is above about -0.4% (prefill), -0.9% (decode) and
-  -0.2% (acceptance), so a quiet arm is often INCONCLUSIVE on acceptance: register A B B A A B B A (four pairs;
-  about -1.0% for acceptance) or calibrate the noise at the 512-token budget first. Each A/A calibration
+  12-27). The half-width of the one-sided 90% bounds is the larger of two: the registered noise scaled by
+  its Student t (5 degrees of freedom), and the spread the pairs show scaled by theirs (pairs minus one), so two
+  pairs that happen to agree cannot narrow it. **PASS** when the lower bound is above minus the margin
+  (prefill 2%, decode 3%, acceptance 3%), **REGRESSION** when the upper bound is below it, else
+  **INCONCLUSIVE**, which blocks adoption. A measured effect at the margin can never pass. alpha 0.10 is an
+  upper bound on passing a true loss at the margin: with two pairs and the registered noise it is about 3%
+  (simulated). `--inject decode=-0.03` shows the first property only when the arms measured the same. The
+  block order is part of the spec and must match exactly: an INCONCLUSIVE arm is not adopted, and more blocks
+  mean a new window with a new spec (register `ABBAABBA` up front for eight). The verdict refuses receipts that
+  do not match the design: a cell, rep or request missing, a request without a prompt sha256, a request from
+  outside the bench or a cell where that was not checked, a changed workload or prompt, a reordered,
+  repeated or extended block order, two receipts of one window or one server start, or a spec whose sha256
+  differs from the one recorded. With the registered noise and one A B B A, an arm whose pairs agree passes
+  when its measured effect is above about -0.4% (prefill), -0.9% (decode) and -0.2% (acceptance), so a quiet
+  arm is often INCONCLUSIVE on acceptance: register A B B A A B B A (four pairs; about -1.0% for acceptance) or
+  calibrate the noise at the 512-token budget first. Each A/A calibration
   replaces the registered noise before the next spec is frozen.
 - **Tool-calling smoke.** `window.sh smoke --dsml-trials 20` adds, thinking off at temperature 1.0: a tool
   round trip through a tool result, a named `tool_choice` among two tools, `tool_choice: "required"` on a

@@ -3,9 +3,11 @@ through tools/speed_gate.py end to end; synthetic ABBA receipts check the verdic
 
 from __future__ import annotations
 
+import hashlib
 import http.server
 import importlib.util
 import json
+import math
 import random
 import sys
 import threading
@@ -37,7 +39,11 @@ def manifest(window, reps=3, **change):
     return dict({"schema": 1, "engine": "flare", "seed": 20261230, "model": "m", "tokenizer_sha256": "t",
                  "temperature": 1.0, "top_p": {"deepseek": 1.0}, "reps": reps, "decode_budget": 512,
                  "warmup": "full", "tasks": list(TASKS), "max_model_len": 1048576, "lengths": list(LENGTHS),
-                 "concurrency": list(CONCURRENCY), "window": window}, **change)
+                 "concurrency": list(CONCURRENCY), "window": window, "server_start": f"boot-1:{window}"}, **change)
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
 
 
 def receipt(path: Path, scale: dict, rng: random.Random, block_noise=0.003, rep_noise=0.005, foreign=0, reps=3,
@@ -51,14 +57,14 @@ def receipt(path: Path, scale: dict, rng: random.Random, block_noise=0.003, rep_
                 value = 2000 * scale.get("prefill", 1) * block["prefill"] * (1 + rng.gauss(0, rep_noise))
                 rows.append({"kind": "prefill", "rep": rep, "concurrency": conc, "length": length,
                              "foreign_requests": foreign,
-                             "requests": [{"prefill_tok_s": value, "input_sha256": f"p{length}-{rep}-{i}"}
+                             "requests": [{"prefill_tok_s": value, "input_sha256": sha(f"p{length}-{rep}-{i}")}
                                           for i in range(conc)]})
             for task in TASKS:
                 rate = 40 / conc ** 0.3 * scale.get("decode", 1) * block["decode"] * (1 + rng.gauss(0, rep_noise))
                 accept = 2.5 * scale.get("acceptance", 1) * block["acceptance"] * (1 + rng.gauss(0, rep_noise))
                 rows.append({"kind": "decode", "task": task, "sampler": "deepseek", "rep": rep, "concurrency": conc,
                              "foreign_requests": 0, "acceptance_length": accept,
-                             "requests": [{"decode_tok_s": rate, "input_sha256": f"d{task}-{rep}-{i}"}
+                             "requests": [{"decode_tok_s": rate, "input_sha256": sha(f"d{task}-{rep}-{i}")}
                                           for i in range(conc)]})
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     return str(path)
@@ -178,8 +184,14 @@ def drop(kind, rep=None, first_only=True):
     (lambda rows: [{k: v for k, v in r.items() if k != "foreign_requests"} for r in rows], "contamination not checked"),
     (lambda rows: [dict(r, manifest=dict(r["manifest"], decode_budget=200)) if "manifest" in r else r for r in rows],
      "workload differs"),
-    (lambda rows: [dict(r, requests=[dict(q, input_sha256="other") for q in r["requests"]]) if "requests" in r else r
-                   for r in rows], "prompts differ"),
+    (lambda rows: [dict(r, requests=[dict(q, input_sha256=sha("other")) for q in r["requests"]]) if "requests" in r
+                   else r for r in rows], "prompts differ"),
+    (lambda rows: [dict(r, requests=[dict(q, input_sha256=None) for q in r["requests"]]) if "requests" in r else r
+                   for r in rows], "no prompt sha256"),
+    (lambda rows: [dict(r, foreign_requests=False) if r.get("kind") == "decode" else r for r in rows],
+     "contamination not checked"),
+    (lambda rows: [dict(r, requests=[dict(q, decode_tok_s=True) for q in r["requests"]]) if r.get("kind") == "decode"
+                   else r for r in rows], "missing, partial"),
 ])
 def test_a_block_that_breaks_the_design_is_inconclusive(tmp_path, change, message):
     blocks = abba(tmp_path)
@@ -211,7 +223,38 @@ def test_the_same_receipt_or_window_twice_is_inconclusive(tmp_path):
     assert "twice" in why(gate.verdict(gate.DEFAULT_SPEC, [*blocks[:3], ("A", blocks[0][1])]))
     edit(blocks[3][1], lambda rows: [dict(r, manifest=dict(r["manifest"], window="lil-a1")) if "manifest" in r else r
                                      for r in rows])
-    assert "own window" in why(gate.verdict(gate.DEFAULT_SPEC, blocks))
+    assert "manifest window missing or repeated" in why(gate.verdict(gate.DEFAULT_SPEC, blocks))
+
+
+def test_two_receipts_of_one_server_start_are_inconclusive(tmp_path):
+    blocks = abba(tmp_path)
+    edit(blocks[2][1], lambda rows: [dict(r, manifest=dict(r["manifest"], server_start="boot-1:lil-b1"))
+                                     if "manifest" in r else r for r in rows])
+    assert "server_start missing or repeated" in why(gate.verdict(gate.DEFAULT_SPEC, blocks))
+
+
+def test_a_design_is_never_extended_after_the_numbers(tmp_path):
+    rng = random.Random(4)
+    paths = [receipt(tmp_path / f"{n}.jsonl", {}, rng) for n in ("a1", "b1", "b2", "a2", "a3", "b3", "b4", "a4")]
+    eight = list(zip("ABBAABBA", paths, strict=True))
+    assert "arm order ABBAABBA is not the registered ABBA" in why(gate.verdict(gate.DEFAULT_SPEC, eight))
+    registered = gate.verdict(dict(gate.DEFAULT_SPEC, design="ABBAABBA"), eight)
+    assert all("effect_pct" in e for e in registered["endpoints"].values())
+    assert "arm order ABBA is not" in why(gate.verdict(dict(gate.DEFAULT_SPEC, design="ABBAABBA"), eight[:4]))
+
+
+def test_block_scores_and_bounds_are_the_registered_arithmetic():
+    spec = gate.DEFAULT_SPEC
+    cells = {"decode|code|deepseek|C1": {0: 30.0, 1: 50.0}, "decode|code|deepseek|C8": {0: 10.0}}
+    expected = math.exp((0.55 * math.log(40) + 0.1 * math.log(10)) / 0.65)
+    assert gate.block_score(spec, cells) == pytest.approx(expected)
+    flat = {"decode|code|deepseek|C1": {0: 100.0}}
+    down = {"decode|code|deepseek|C1": {0: 98.0}}
+    e = gate.endpoint_verdict(spec, "decode", [flat, down, down, flat], [(0, 1), (3, 2)])
+    half = gate.t_quantile(0.10, 5) * 0.014  # sqrt(2 sigma^2 / 2) = sigma; the pairs agree exactly
+    assert e["effect_pct"] == pytest.approx(-2.0) and e["half_width_pct"] == pytest.approx(100 * half, abs=0.01)
+    assert e["verdict"] == "INCONCLUSIVE" and e["lower_pct"] < -3 < e["upper_pct"]
+    assert gate.t_quantile(0.10, 200) == gate.t_quantile(0.10, 30)
 
 
 def test_an_unregistered_concurrency_or_an_empty_gate_is_refused(tmp_path):
@@ -276,8 +319,16 @@ class FakeFlare:
         content = body["messages"][-1]["content"]
 
         def call(name, city="Oslo"):
-            return {"id": f"c-{name}-{city}", "type": "function",
+            made = {"id": f"c-{name}-{city}", "type": "function",
                     "function": {"name": name, "arguments": json.dumps({"city": city})}}
+            if self.fault == "untyped":
+                del made["type"]
+            if self.fault == "no_id":
+                made["id"] = ""
+            return made
+
+        if self.fault == "informational" and (body.get("parallel_tool_calls") or body["reasoning_effort"] == "high"):
+            return {"content": "No."}
 
         if body["messages"][-1]["role"] == "tool":
             degrees = "7" if self.fault == "unsigned" else body["messages"][-1]["content"]
@@ -355,6 +406,7 @@ def run_bench(tmp_path, base, name, monkeypatch):
         bench = load(WINDOW / "bench.py")
     finally:
         sys.path.remove(str(WINDOW))
+    monkeypatch.setattr(bench, "server_start", lambda: f"boot-1:{name}")  # a restart per block
     out = tmp_path / name.split(".")[0] / name  # its own folder: the window label
     monkeypatch.setattr(sys, "argv", ["bench.py", "--base", base, "--tokenizer", str(tokenizer(tmp_path)), "--out",
                                       str(out), "--model", "m", "--reps", "2", "--lengths", "16,32", "--concurrency",
@@ -462,3 +514,54 @@ def test_the_smoke_command_takes_only_a_trial_count_and_never_marks_a_pass_other
     r = bash(tmp_path, f"need_window() {{ :; }}; cmd_smoke {args}")
     assert r.returncode != 0 and "smoke takes nothing or --dsml-trials N" in r.stderr
     assert not list(tmp_path.rglob("smoke-ok"))
+
+
+@pytest.mark.parametrize(("answer", "ok"), [
+    ("It is -7°C.", True), ("The temperature is -7.", True), ("The temperature is minus seven.", True),
+    ("It is -7.0 degrees.", True), ("It is \u22127 degrees", True), ("It is -7.5°C.", False), ("It is 7 degrees.", False),
+    ("It is -70 degrees.", False), ("It is 17.7 degrees.", False)])
+def test_the_round_trip_accepts_a_signed_seven_and_nothing_else(answer, ok):
+    assert bool(load(WINDOW / "smoke.py").MINUS_SEVEN.search(answer)) is ok
+
+
+@pytest.mark.parametrize("fault", ["untyped", "no_id"])
+def test_a_call_without_a_type_or_an_id_fails(fault):
+    fake = FakeFlare(fault=fault)
+    server, base = fake.serve()
+    try:
+        summary = load(WINDOW / "smoke.py").summary(load(WINDOW / "smoke.py").run(base, "m", dsml_trials=1))
+    finally:
+        server.shutdown()
+    assert summary["dsml_named_choice"] == summary["dsml_required_choice"] == "0/1", summary
+
+
+def test_informational_checks_never_fail_the_smoke(tmp_path, monkeypatch):
+    smoke = load(WINDOW / "smoke.py")
+    fake = FakeFlare(fault="informational")
+    server, base = fake.serve()
+    try:
+        monkeypatch.setattr(sys, "argv", ["smoke.py", "--base", base, "--model", "m", "--out", str(tmp_path / "s.json"),
+                                          "--dsml-trials", "1"])
+        assert smoke.main() == 0
+    finally:
+        server.shutdown()
+    summary = json.loads((tmp_path / "s.json").read_text())["summary"]
+    assert summary["dsml_parallel"] == "0/1" and summary["dsml_named_choice_thinking"] == "0/1", summary
+
+
+@pytest.mark.parametrize("args", ["--out /tmp/x", "--lengths 8192", "--sampler all", "--warmup", "--window w"])
+def test_the_bench_command_passes_on_only_sampler_and_warmup(tmp_path, args):
+    from tests.test_recovery import bash, calls
+    r = bash(tmp_path, f"need_window() {{ die never; }}; cmd_bench {args}")
+    assert r.returncode != 0 and "bench" in r.stderr and "never" not in r.stderr
+    assert "bench" not in calls(tmp_path)
+
+
+def test_the_bench_command_names_the_window_in_the_receipt(tmp_path):
+    from tests.test_recovery import GATE, bash
+    r = bash(tmp_path, GATE + 'KIT=$R/fakekit; mkdir -p "$KIT"; /usr/bin/python3() { printf "%s\\n" "$@" > "$TMP/argv"; }; '
+                              'cmd_bench --sampler both --warmup basic')
+    assert r.returncode == 0, r.stderr
+    argv = (tmp_path / "argv").read_text().split("\n")
+    assert argv[argv.index("--window") + 1] == "lil-20261227T100000Z"
+    assert argv[-5:-1] == ["--sampler", "both", "--warmup", "basic"]

@@ -532,8 +532,16 @@ cmd_smoke() {  # [--dsml-trials N]: only that option passes through, so the targ
     touch "$STATE/smoke-ok"
 }
 
-cmd_bench() {  # receipts carry no client traffic: the gate stays closed from start to end
-    local out label rc=0
+cmd_bench() {  # [--sampler deepseek|glm|both] [--warmup basic|full]; receipts carry no client traffic
+    local out label rc=0 extra=()
+    while (( $# )); do  # only these pass through: target, output, matrix and window label stay the kit's
+        case $1 in
+            --sampler) [[ ${2:-} =~ ^(deepseek|glm|both)$ ]] || die "bench --sampler takes deepseek, glm or both" ;;
+            --warmup) [[ ${2:-} =~ ^(basic|full)$ ]] || die "bench --warmup takes basic or full" ;;
+            *) die "bench takes only --sampler deepseek|glm|both and --warmup basic|full" ;;
+        esac
+        extra+=("$1" "$2"); shift 2
+    done
     need_window; label=$LABEL
     # Admission under the window lock: refuse an open gate before anything is published, then hold the
     # window's bench lock (fd 6) for the bench's lifetime. bench.py inherits fd 6, so the gate stays
@@ -548,7 +556,8 @@ cmd_bench() {  # receipts carry no client traffic: the gate stays closed from st
     out="$STATE/bench-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
     /usr/bin/python3 "$KIT/bench.py" --base "http://127.0.0.1:$API_PORT" --tokenizer "$R/tokenizer.json" \
         --model "$SERVED_NAME" --slot-cap "$MAX_CONCURRENCY" --reps "$BENCH_REPS" \
-        --decode-tokens "$BENCH_DECODE_TOKENS" --seed "$BENCH_SEED" --worker "$WORKER" --out "$out" "$@" || rc=$?
+        --decode-tokens "$BENCH_DECODE_TOKENS" --seed "$BENCH_SEED" --worker "$WORKER" --window "$label" \
+        --out "$out" ${extra[@]+"${extra[@]}"} || rc=$?
     (( rc == 0 )) || die "bench failed (rc $rc)"
     ! gate_listening || die "the client gate is open after the bench; $out may hold client requests"
     bind_window "$label" || die "window $label closed during the bench; $out is not a receipt of a stable window"
