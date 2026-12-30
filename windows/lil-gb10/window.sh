@@ -533,7 +533,7 @@ cmd_smoke() {  # [--dsml-trials N]: only that option passes through, so the targ
 }
 
 cmd_bench() {  # [--sampler deepseek|glm|both] [--warmup basic|full]; receipts carry no client traffic
-    local out label rc=0 extra=()
+    local out label pid rc=0 extra=()
     while (( $# )); do  # only these pass through: target, output, matrix and window label stay the kit's
         case $1 in
             --sampler) [[ ${2:-} =~ ^(deepseek|glm|both)$ ]] || die "bench --sampler takes deepseek, glm or both" ;;
@@ -554,10 +554,11 @@ cmd_bench() {  # [--sampler deepseek|glm|both] [--warmup basic|full]; receipts c
     { exec 6>"$STATE/.bench.lock" && flock -n 6; } 2>/dev/null || { exec 9>&-; die "another bench of window $label runs"; }
     exec 9>&-
     out="$STATE/bench-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+    pid=$(systemctl --user show dsv41-lil-r0.service -p MainPID --value) || pid=0  # names the server start
     /usr/bin/python3 "$KIT/bench.py" --base "http://127.0.0.1:$API_PORT" --tokenizer "$R/tokenizer.json" \
         --model "$SERVED_NAME" --slot-cap "$MAX_CONCURRENCY" --reps "$BENCH_REPS" \
         --decode-tokens "$BENCH_DECODE_TOKENS" --seed "$BENCH_SEED" --worker "$WORKER" --window "$label" \
-        --out "$out" ${extra[@]+"${extra[@]}"} || rc=$?
+        --server-pid "${pid:-0}" --out "$out" ${extra[@]+"${extra[@]}"} || rc=$?
     (( rc == 0 )) || die "bench failed (rc $rc)"
     ! gate_listening || die "the client gate is open after the bench; $out may hold client requests"
     bind_window "$label" || die "window $label closed during the bench; $out is not a receipt of a stable window"

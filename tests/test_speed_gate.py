@@ -11,6 +11,7 @@ import math
 import random
 import sys
 import threading
+import uuid
 from pathlib import Path
 
 import pytest
@@ -39,7 +40,7 @@ def manifest(window, reps=3, **change):
     return dict({"schema": 1, "engine": "flare", "seed": 20261230, "model": "m", "tokenizer_sha256": "t",
                  "temperature": 1.0, "top_p": {"deepseek": 1.0}, "reps": reps, "decode_budget": 512,
                  "warmup": "full", "tasks": list(TASKS), "max_model_len": 1048576, "lengths": list(LENGTHS),
-                 "concurrency": list(CONCURRENCY), "window": window, "server_start": f"boot-1:{window}"}, **change)
+                 "concurrency": list(CONCURRENCY), "window": window, "server_start": f"{uuid.uuid5(uuid.NAMESPACE_URL, window)}:{len(window)}"}, **change)
 
 
 def sha(text):
@@ -89,7 +90,7 @@ def why(result):
 
 
 @pytest.mark.parametrize("seed", range(5))
-def test_an_unchanged_arm_passes_in_a_session_as_quiet_as_registered(tmp_path, seed):
+def test_an_unchanged_arm_passes_in_a_session_much_quieter_than_registered(tmp_path, seed):
     result = gate.verdict(gate.DEFAULT_SPEC, abba(tmp_path, seed=seed, block_noise=0.001))
     assert result["overall"] == "ADOPT-OK", result["endpoints"]
     assert all(e["noise_source"] == "registered" for e in result["endpoints"].values())
@@ -98,7 +99,7 @@ def test_an_unchanged_arm_passes_in_a_session_as_quiet_as_registered(tmp_path, s
 @pytest.mark.parametrize(("inject", "endpoint"), [({"decode": -0.03}, "decode"), ({"prefill": -0.02}, "prefill"),
                                                   ({"acceptance": -0.03}, "acceptance")])
 @pytest.mark.parametrize("seed", range(5))
-def test_an_injected_regression_at_the_margin_never_passes(tmp_path, inject, endpoint, seed):
+def test_an_injected_margin_loss_in_these_seeded_sessions_does_not_pass(tmp_path, inject, endpoint, seed):
     result = gate.verdict(gate.DEFAULT_SPEC, abba(tmp_path, seed=seed), inject)
     assert result["endpoints"][endpoint]["verdict"] != "PASS"
     assert result["overall"] != "ADOPT-OK"
@@ -223,14 +224,19 @@ def test_the_same_receipt_or_window_twice_is_inconclusive(tmp_path):
     assert "twice" in why(gate.verdict(gate.DEFAULT_SPEC, [*blocks[:3], ("A", blocks[0][1])]))
     edit(blocks[3][1], lambda rows: [dict(r, manifest=dict(r["manifest"], window="lil-a1")) if "manifest" in r else r
                                      for r in rows])
-    assert "manifest window missing or repeated" in why(gate.verdict(gate.DEFAULT_SPEC, blocks))
+    assert "manifest window missing, malformed or repeated" in why(gate.verdict(gate.DEFAULT_SPEC, blocks))
 
 
 def test_two_receipts_of_one_server_start_are_inconclusive(tmp_path):
     blocks = abba(tmp_path)
-    edit(blocks[2][1], lambda rows: [dict(r, manifest=dict(r["manifest"], server_start="boot-1:lil-b1"))
+    first = json.loads(Path(blocks[1][1]).read_text().splitlines()[0])["manifest"]["server_start"]
+    edit(blocks[2][1], lambda rows: [dict(r, manifest=dict(r["manifest"], server_start=first))
                                      if "manifest" in r else r for r in rows])
-    assert "server_start missing or repeated" in why(gate.verdict(gate.DEFAULT_SPEC, blocks))
+    assert "server_start missing, malformed or repeated" in why(gate.verdict(gate.DEFAULT_SPEC, blocks))
+    for bad in ("", "boot:1", ["x"]):
+        edit(blocks[2][1], lambda rows, bad=bad: [dict(r, manifest=dict(r["manifest"], server_start=bad))
+                                                  if "manifest" in r else r for r in rows])
+        assert "server_start missing, malformed" in why(gate.verdict(gate.DEFAULT_SPEC, blocks))
 
 
 def test_a_design_is_never_extended_after_the_numbers(tmp_path):
@@ -406,7 +412,7 @@ def run_bench(tmp_path, base, name, monkeypatch):
         bench = load(WINDOW / "bench.py")
     finally:
         sys.path.remove(str(WINDOW))
-    monkeypatch.setattr(bench, "server_start", lambda: f"boot-1:{name}")  # a restart per block
+    monkeypatch.setattr(bench, "server_start", lambda pid: f"{uuid.uuid5(uuid.NAMESPACE_URL, name)}:1")  # a restart per block
     out = tmp_path / name.split(".")[0] / name  # its own folder: the window label
     monkeypatch.setattr(sys, "argv", ["bench.py", "--base", base, "--tokenizer", str(tokenizer(tmp_path)), "--out",
                                       str(out), "--model", "m", "--reps", "2", "--lengths", "16,32", "--concurrency",
@@ -565,3 +571,23 @@ def test_the_bench_command_names_the_window_in_the_receipt(tmp_path):
     argv = (tmp_path / "argv").read_text().split("\n")
     assert argv[argv.index("--window") + 1] == "lil-20261227T100000Z"
     assert argv[-5:-1] == ["--sampler", "both", "--warmup", "basic"]
+
+
+def test_the_bench_command_names_rank_0s_process_for_the_server_start(tmp_path):
+    from tests.test_recovery import GATE, bash
+    r = bash(tmp_path, GATE + 'KIT=$R/fakekit; mkdir -p "$KIT"; /usr/bin/python3() { printf "%s\\n" "$@" > "$TMP/argv"; }; '
+                              'systemctl() { [[ $* == *"dsv41-lil-r0.service -p MainPID"* ]] && echo 4242; true; }; cmd_bench')
+    assert r.returncode == 0, r.stderr
+    argv = (tmp_path / "argv").read_text().split("\n")
+    assert argv[argv.index("--server-pid") + 1] == "4242"
+
+
+def test_server_start_reads_only_the_named_process():
+    sys.path.insert(0, str(WINDOW))
+    try:
+        bench = load(WINDOW / "bench.py")
+    finally:
+        sys.path.remove(str(WINDOW))
+    assert bench.server_start(None) is None and bench.server_start(0) is None
+    import os
+    assert bench.server_start(os.getpid()) is None  # a python process, not flare

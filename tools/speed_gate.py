@@ -123,6 +123,7 @@ def check_spec(spec: dict) -> None:
 
 # Manifest fields that define the workload: every block of one verdict must carry the same values.
 SHA256 = re.compile(r"[0-9a-f]{64}")
+IDENTITY = {"window": re.compile(r"[A-Za-z0-9._-]+"), "server_start": re.compile(r"[0-9a-f-]{36}:[0-9]+")}
 WORKLOAD = ("schema", "engine", "seed", "model", "tokenizer_sha256", "temperature", "top_p", "reps", "decode_budget",
             "warmup", "tasks", "max_model_len", "lengths", "concurrency")
 METRIC = {"prefill": "prefill_tok_s", "decode": "decode_tok_s"}
@@ -211,10 +212,10 @@ def design_problem(spec: dict, blocks: list[tuple[str, str]], read: list[dict]) 
         return f"arm order {arms} is not the registered {spec['design']}"
     if len({b["digest"] for b in read}) != len(read):
         return "the same receipt is given twice"
-    for key in ("window", "server_start"):
+    for key, form in IDENTITY.items():  # a window label, and boot id:start ticks of rank 0's serving process
         seen = [b["manifest"].get(key) for b in read]
-        if None in seen or len(set(seen)) != len(seen):
-            return f"each block must come from its own restart: manifest {key} missing or repeated"
+        if not all(isinstance(v, str) and form.fullmatch(v) for v in seen) or len(set(seen)) != len(seen):
+            return f"each block must come from its own restart: manifest {key} missing, malformed or repeated"
     for key in WORKLOAD:
         if len({json.dumps(b["manifest"].get(key), sort_keys=True) for b in read}) != 1:
             return f"the workload differs between blocks ({key})"

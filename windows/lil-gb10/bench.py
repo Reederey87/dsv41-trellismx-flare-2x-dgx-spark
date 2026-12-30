@@ -11,7 +11,6 @@ import hashlib
 import http.client
 import itertools
 import json
-import os
 import random
 import subprocess
 import threading
@@ -123,20 +122,17 @@ def node_context(worker=None):
         return {"unavailable": str(error)[:200]}
 
 
-def server_start():
-    """This boot and the start time of the oldest flare process on this node: a restart changes it, a rerun of the
-    bench on the same server does not. None when /proc has no flare process (e.g. not on the head)."""
+def server_start(pid):
+    """This boot and the start time of the serving process (rank 0's MainPID, from window.sh): a restart changes it,
+    a rerun of the bench on the same server does not. None unless that pid is a running flare process."""
+    if not pid or pid <= 0:
+        return None
     try:
         boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-        ticks = []
-        for pid in filter(str.isdigit, os.listdir("/proc")):
-            try:
-                if Path(f"/proc/{pid}/comm").read_text().strip() == "flare":
-                    ticks.append(int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[19]))
-            except (OSError, ValueError, IndexError):
-                continue
-        return f"{boot}:{min(ticks)}" if ticks else None
-    except OSError:
+        if Path(f"/proc/{pid}/comm").read_text().strip() != "flare":
+            return None
+        return f"{boot}:{int(Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()[19])}"
+    except (OSError, ValueError, IndexError):
         return None
 
 
@@ -165,6 +161,7 @@ def main():
                         help="full: one cold prompt per length and one decode batch per concurrency first")
     parser.add_argument("--worker", help="ssh target of the worker, for its clocks and memory per cell")
     parser.add_argument("--window", help="the window label (window.sh passes it); default: the output's folder name")
+    parser.add_argument("--server-pid", type=int, help="rank 0's MainPID (window.sh passes it), for server_start")
     args = parser.parse_args()
     args.base = args.base.rstrip("/")
     if args.reps < 1 or args.decode_tokens < 2:
@@ -177,7 +174,7 @@ def main():
                 "tokenizer_sha256": hashlib.sha256(args.tokenizer.read_bytes()).hexdigest(),
                 "temperature": 1.0, "top_p": {name: SAMPLERS[name] for name in samplers},
                 "slot_cap": args.slot_cap, "warmup": args.warmup, "tasks": [t for t, _ in TASKS],
-                "window": args.window or args.out.resolve().parent.name, "server_start": server_start(),
+                "window": args.window or args.out.resolve().parent.name, "server_start": server_start(args.server_pid),
                 "reps": args.reps, "decode_budget": args.decode_tokens,
                 "lengths": [int(x) for x in args.lengths.split(",")],
                 "concurrency": [int(x) for x in args.concurrency.split(",")],
