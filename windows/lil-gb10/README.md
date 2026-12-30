@@ -453,6 +453,13 @@ lost worker telemetry.
   v0.7.11 renders a named choice like auto and answers a wrong or missing call with HTTP 500, and constrains
   `required` only with thinking off (#1137, fixed in v0.8.0 by #1164), so the named check may fail on a
   v0.7.11 arm.
+- **Cold long-context ladder.** `ladder.py` sends one new prompt per length (default 128K, 256K, 384K and
+  512K tokens) at batch 1 with a fresh nonce, so no cache can answer it, and records the time to first token.
+  Every rung must report exactly its length and zero cached tokens; the ladder stops at the first failure.
+  This is the path where a cold long prefill once tripped the 120 s graph deadline (Flare #1387, fixed in
+  v0.8.0 by #1408), so run it on a v0.8.0 arm inside a window, with the client gate closed:
+  `/usr/bin/python3 KIT/ladder.py --base http://127.0.0.1:8002 --tokenizer KIT/tokenizer.json --model NAME
+  --out WINDOW/ladder.jsonl`.
 
 ## Pre-registered gate (written before the first window)
 

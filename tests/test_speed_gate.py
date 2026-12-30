@@ -549,7 +549,8 @@ class FakeFlare:
                     reply = {"choices": [{"message": fake.chat(body), "finish_reason": finish}], "usage": {}}
                     return self.send(json.dumps(reply).encode())
                 prompt = len(body["prompt"]) if "prompt" in body else 20
-                usage = {"prompt_tokens": prompt, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 0}}
+                cached = 1 if fake.fault == "cached" else 0
+                usage = {"prompt_tokens": prompt, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": cached}}
                 key = "text" if "prompt" in body else "delta"
                 chunks = [{"choices": [{key: "a" if key == "text" else {"content": "1, 2, 3, "}}]},
                           {"choices": [{key: "b" if key == "text" else {"content": "4, 5"}, "finish_reason": "length"}]},
@@ -761,3 +762,21 @@ def test_server_start_reads_only_the_named_process():
     assert bench.server_start(None) is None and bench.server_start(0) is None
     import os
     assert bench.server_start(os.getpid()) is None  # a python process, not flare
+
+
+@pytest.mark.parametrize(("fault", "code", "rungs"), [(None, 0, 3), ("cached", 1, 1)])
+def test_ladder_checks_every_rung_cold_and_stops_at_the_first_failure(tmp_path, fault, code, rungs):
+    fake = FakeFlare(fault=fault)
+    server, base = fake.serve()
+    sys.path.insert(0, str(WINDOW))
+    try:
+        ladder = load(WINDOW / "ladder.py")
+        out = tmp_path / "ladder.jsonl"
+        assert ladder.main(["--base", base, "--tokenizer", str(tokenizer(tmp_path)), "--model", "m", "--out", str(out),
+                            "--lengths", "16,32,64", "--nonce", "n"]) == code
+    finally:
+        sys.path.remove(str(WINDOW))
+        server.shutdown()
+    rows = [json.loads(x) for x in out.read_text().splitlines()]
+    assert [r["length"] for r in rows] == [16, 32, 64][:rungs]
+    assert [r["passed"] for r in rows] == [fault is None] * rungs
