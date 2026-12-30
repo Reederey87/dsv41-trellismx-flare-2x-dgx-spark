@@ -30,22 +30,36 @@ gate = load(ROOT / "tools" / "speed_gate.py")
 
 # --- synthetic ABBA receipts ------------------------------------------------------------------------------
 
-def receipt(path: Path, scale: dict, rng: random.Random, block_noise=0.003, rep_noise=0.005, foreign=0, reps=3):
+LENGTHS, CONCURRENCY, TASKS = (8192, 32768), (1, 2, 4, 8), ("prose", "code", "structured")
+
+
+def manifest(window, reps=3, **change):
+    return dict({"schema": 1, "engine": "flare", "seed": 20261230, "model": "m", "tokenizer_sha256": "t",
+                 "temperature": 1.0, "top_p": {"deepseek": 1.0}, "reps": reps, "decode_budget": 512,
+                 "warmup": "full", "tasks": list(TASKS), "max_model_len": 1048576, "lengths": list(LENGTHS),
+                 "concurrency": list(CONCURRENCY), "window": window}, **change)
+
+
+def receipt(path: Path, scale: dict, rng: random.Random, block_noise=0.003, rep_noise=0.005, foreign=0, reps=3,
+            **manifest_change):
     """One bench file: every prefill and decode cell, with block-level and rep-level noise."""
     block = {k: 1 + rng.gauss(0, block_noise) for k in ("prefill", "decode", "acceptance")}
-    rows = [{"manifest": {"schema": 1}}]
+    rows = [{"manifest": manifest(f"lil-{path.stem}", reps, **manifest_change)}]
     for rep in range(reps):
-        for conc in (1, 2, 4, 8):
-            for length in (8192, 32768):
+        for conc in CONCURRENCY:
+            for length in LENGTHS:
                 value = 2000 * scale.get("prefill", 1) * block["prefill"] * (1 + rng.gauss(0, rep_noise))
                 rows.append({"kind": "prefill", "rep": rep, "concurrency": conc, "length": length,
-                             "foreign_requests": foreign, "requests": [{"prefill_tok_s": value}] * conc})
-            for task in ("prose", "code", "structured"):
+                             "foreign_requests": foreign,
+                             "requests": [{"prefill_tok_s": value, "input_sha256": f"p{length}-{rep}-{i}"}
+                                          for i in range(conc)]})
+            for task in TASKS:
                 rate = 40 / conc ** 0.3 * scale.get("decode", 1) * block["decode"] * (1 + rng.gauss(0, rep_noise))
                 accept = 2.5 * scale.get("acceptance", 1) * block["acceptance"] * (1 + rng.gauss(0, rep_noise))
                 rows.append({"kind": "decode", "task": task, "sampler": "deepseek", "rep": rep, "concurrency": conc,
                              "foreign_requests": 0, "acceptance_length": accept,
-                             "requests": [{"decode_tok_s": rate}] * conc})
+                             "requests": [{"decode_tok_s": rate, "input_sha256": f"d{task}-{rep}-{i}"}
+                                          for i in range(conc)]})
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     return str(path)
 
@@ -55,6 +69,17 @@ def abba(tmp_path, scale_b=None, seed=1, **kw):
     scale_b = scale_b or {}
     return [("A", receipt(tmp_path / "a1.jsonl", {}, rng, **kw)), ("B", receipt(tmp_path / "b1.jsonl", scale_b, rng, **kw)),
             ("B", receipt(tmp_path / "b2.jsonl", scale_b, rng, **kw)), ("A", receipt(tmp_path / "a2.jsonl", {}, rng, **kw))]
+
+
+def edit(path, change):
+    """Rewrite a receipt's rows through change(rows) -> rows."""
+    rows = [json.loads(x) for x in Path(path).read_text().splitlines()]
+    Path(path).write_text("".join(json.dumps(r) + "\n" for r in change(rows)))
+
+
+def why(result):
+    assert result["overall"] == "INCONCLUSIVE", result["overall"]
+    return result["endpoints"]["decode"]["why"]
 
 
 @pytest.mark.parametrize("seed", range(5))
@@ -129,13 +154,102 @@ def test_the_spec_is_frozen_by_its_digest_and_refuses_a_margin_below_the_floor(t
         gate.check_spec(dict(gate.DEFAULT_SPEC, endpoints={"decode": {"metric": "d", "margin_pct": 0.2, "gated": True}}))
 
 
+# --- the verdict refuses receipts that are not one registered experiment ---------------------------------
+
+def drop(kind, rep=None, first_only=True):
+    def change(rows):
+        out, done = [], False
+        for r in rows:
+            if r.get("kind") == kind and (rep is None or r["rep"] == rep) and not (first_only and done):
+                done = True
+                continue
+            out.append(r)
+        return out
+    return change
+
+
+@pytest.mark.parametrize(("change", "message"), [
+    (drop("decode"), "full registered matrix"),
+    (drop("prefill", rep=2, first_only=False), "full registered matrix"),
+    (lambda rows: [rows[0], dict(rows[1], skipped="above the server cap"), *rows[2:]], "skipped"),
+    (lambda rows: rows + [rows[1]], "recorded twice"),
+    (lambda rows: [dict(r, foreign_requests=None) if r.get("kind") == "decode" else r for r in rows],
+     "contamination not checked"),
+    (lambda rows: [{k: v for k, v in r.items() if k != "foreign_requests"} for r in rows], "contamination not checked"),
+    (lambda rows: [dict(r, manifest=dict(r["manifest"], decode_budget=200)) if "manifest" in r else r for r in rows],
+     "workload differs"),
+    (lambda rows: [dict(r, requests=[dict(q, input_sha256="other") for q in r["requests"]]) if "requests" in r else r
+                   for r in rows], "prompts differ"),
+])
+def test_a_block_that_breaks_the_design_is_inconclusive(tmp_path, change, message):
+    blocks = abba(tmp_path)
+    edit(blocks[2][1], change)
+    assert message in why(gate.verdict(gate.DEFAULT_SPEC, blocks))
+
+
+def test_a_partial_cell_is_inconclusive(tmp_path):
+    blocks = abba(tmp_path)
+
+    def partial(rows):
+        for r in rows:
+            if r.get("kind") == "decode" and r["concurrency"] == 4:
+                r["requests"][3]["decode_tok_s"] = None  # one of four requests failed
+                break
+        return rows
+    edit(blocks[1][1], partial)
+    assert "missing, partial" in why(gate.verdict(gate.DEFAULT_SPEC, blocks))
+
+
+@pytest.mark.parametrize("order", ["AABB", "ABAB", "BAAB"])
+def test_blocks_out_of_the_registered_order_are_inconclusive(tmp_path, order):
+    paths = [p for _, p in abba(tmp_path)]
+    assert "arm order" in why(gate.verdict(gate.DEFAULT_SPEC, list(zip(order, paths, strict=True))))
+
+
+def test_the_same_receipt_or_window_twice_is_inconclusive(tmp_path):
+    blocks = abba(tmp_path)
+    assert "twice" in why(gate.verdict(gate.DEFAULT_SPEC, [*blocks[:3], ("A", blocks[0][1])]))
+    edit(blocks[3][1], lambda rows: [dict(r, manifest=dict(r["manifest"], window="lil-a1")) if "manifest" in r else r
+                                     for r in rows])
+    assert "own window" in why(gate.verdict(gate.DEFAULT_SPEC, blocks))
+
+
+def test_an_unregistered_concurrency_or_an_empty_gate_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="no registered weight"):
+        gate.verdict(dict(gate.DEFAULT_SPEC, weights={"concurrency": {"1": 1}}), abba(tmp_path))
+    ungated = {k: dict(v, gated=False) for k, v in gate.DEFAULT_SPEC["endpoints"].items()}
+    with pytest.raises(ValueError, match="gates no endpoint"):
+        gate.check_spec(dict(gate.DEFAULT_SPEC, endpoints=ungated))
+    with pytest.raises(ValueError, match="balanced"):
+        gate.check_spec(dict(gate.DEFAULT_SPEC, design="ABB"))
+
+
+def test_a_measured_effect_at_the_margin_never_passes(tmp_path):
+    for name, endpoint in gate.DEFAULT_SPEC["endpoints"].items():
+        margin = endpoint["margin_pct"] / 100
+        (tmp_path / name).mkdir()
+        result = gate.verdict(gate.DEFAULT_SPEC, abba(tmp_path / name, block_noise=0, rep_noise=0),
+                              {name: -margin})
+        assert result["endpoints"][name]["verdict"] != "PASS", (name, result["endpoints"][name])
+
+
+def test_the_verdict_cli_needs_the_registered_digest(tmp_path):
+    out = tmp_path / "spec.json"
+    gate.main(["spec", "--out", str(out)])
+    with pytest.raises(SystemExit):
+        gate.main(["verdict", "--spec", str(out), *[f"{a}{i}={p}" for i, (a, p) in enumerate(abba(tmp_path))]])
+    with pytest.raises(FileExistsError):
+        gate.main(["spec", "--out", str(out)])
+
+
 # --- bench.py against a fake Flare with counters --------------------------------------------------------
 
 class FakeFlare:
     """Answers the routes bench.py and smoke.py use; counts requests like flare_http_requests_total."""
 
-    def __init__(self, foreign_every=0, honour_choice=True):
+    def __init__(self, foreign_every=0, honour_choice=True, fault=None):
         self.requests = 0
+        self.fault = fault  # one way to get a tool-calling check subtly wrong
         self.foreign_every = foreign_every
         self.honour_choice = honour_choice
         self.lock = threading.Lock()
@@ -166,13 +280,17 @@ class FakeFlare:
                     "function": {"name": name, "arguments": json.dumps({"city": city})}}
 
         if body["messages"][-1]["role"] == "tool":
-            return {"content": f"It is {body['messages'][-1]['content']} degrees in Oslo."}
+            degrees = "7" if self.fault == "unsigned" else body["messages"][-1]["content"]
+            return {"content": f"It is {degrees} degrees in Oslo."}
         if body.get("response_format"):
             return {"content": json.dumps({"name": "Aurora", "crew": 40, "ports": ["Oslo", "Lima", "Kobe"]})}
         if isinstance(choice, dict) and self.honour_choice:
-            return {"content": "", "tool_calls": [call(choice["function"]["name"], "Lima")]}
+            city = "Oslo" if "Oslo" in content else "Lima"
+            if self.fault == "city":
+                city = {"Oslo": "Lima", "Lima": "Oslo"}[city]
+            return {"content": "", "tool_calls": [call(choice["function"]["name"], city)]}
         if choice == "required" and self.honour_choice:
-            return {"content": "", "tool_calls": [call(names[0])]}
+            return {"content": "", "tool_calls": [call("delete_files" if self.fault == "undeclared" else names[0])]}
         if "both cities" in content:
             return {"content": "", "tool_calls": [call(names[0], "Oslo"), call(names[0], "Lima")]}
         if names and ("temperature" in content or "Lima" in content):
@@ -202,13 +320,14 @@ class FakeFlare:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 fake.count()
                 if not body.get("stream"):
-                    message = fake.chat(body)
-                    return self.send(json.dumps({"choices": [{"message": message}], "usage": {}}).encode())
+                    finish = "length" if fake.fault == "length" else "stop"
+                    reply = {"choices": [{"message": fake.chat(body), "finish_reason": finish}], "usage": {}}
+                    return self.send(json.dumps(reply).encode())
                 prompt = len(body["prompt"]) if "prompt" in body else 20
                 usage = {"prompt_tokens": prompt, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 0}}
                 key = "text" if "prompt" in body else "delta"
-                chunks = [{"choices": [{key: "a" if key == "text" else {"content": "a"}}]},
-                          {"choices": [{key: "b" if key == "text" else {"content": "b"}, "finish_reason": "length"}]},
+                chunks = [{"choices": [{key: "a" if key == "text" else {"content": "1, 2, 3, "}}]},
+                          {"choices": [{key: "b" if key == "text" else {"content": "4, 5"}, "finish_reason": "length"}]},
                           {"choices": [], "usage": usage}]
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -236,7 +355,7 @@ def run_bench(tmp_path, base, name, monkeypatch):
         bench = load(WINDOW / "bench.py")
     finally:
         sys.path.remove(str(WINDOW))
-    out = tmp_path / name
+    out = tmp_path / name.split(".")[0] / name  # its own folder: the window label
     monkeypatch.setattr(sys, "argv", ["bench.py", "--base", base, "--tokenizer", str(tokenizer(tmp_path)), "--out",
                                       str(out), "--model", "m", "--reps", "2", "--lengths", "16,32", "--concurrency",
                                       "1,2", "--decode-tokens", "4", "--slot-cap", "2", "--warmup", "full"])
@@ -259,7 +378,7 @@ def test_bench_records_cells_the_gate_reads(tmp_path, monkeypatch):
     blocks = list(zip("ABBA", map(str, files), strict=True))
     result = gate.verdict(gate.DEFAULT_SPEC, blocks)
     assert set(result["endpoints"]) == {"prefill", "decode", "acceptance"} and not result["failed_cells"]
-    assert all("verdict" in e for e in result["endpoints"].values())
+    assert all("effect_pct" in e for e in result["endpoints"].values()), result["endpoints"]
 
 
 def test_bench_counts_requests_nobody_in_the_bench_sent(tmp_path, monkeypatch):
@@ -271,7 +390,7 @@ def test_bench_counts_requests_nobody_in_the_bench_sent(tmp_path, monkeypatch):
         server.shutdown()
     rows = [json.loads(x) for x in out.read_text().splitlines()[1:]]
     assert any(r["foreign_requests"] > 0 for r in rows)
-    _, _, failed = gate.cell_values(out)
+    failed = gate.read_block(out)["failed"]
     assert failed and "foreign request" in failed[0]
 
 
@@ -296,9 +415,50 @@ def test_dsml_slice_counts_each_check_over_its_trials(tmp_path, honour, failing)
 
 def test_the_schema_check_rejects_extra_keys_wrong_types_and_missing_keys():
     smoke = load(WINDOW / "smoke.py")
-    good = {"name": "A", "crew": 3, "ports": ["x"]}
-    assert smoke.conforms(good, smoke.SHIP)
+    good = {"name": "A", "crew": 3, "ports": ["x", "y", "z"]}
+    assert smoke.conforms(good, smoke.SHIP) and smoke.conforms(dict(good, crew=40.0), smoke.SHIP)
+    assert not smoke.conforms(dict(good, crew=40.5), smoke.SHIP)
+    assert not smoke.conforms(dict(good, ports=["x"]), smoke.SHIP)
+    assert not smoke.conforms(dict(good, name=" "), smoke.SHIP)
     assert not smoke.conforms(dict(good, extra=1), smoke.SHIP)
     assert not smoke.conforms(dict(good, crew="3"), smoke.SHIP)
     assert not smoke.conforms(dict(good, crew=True), smoke.SHIP)
     assert not smoke.conforms({"name": "A", "crew": 3}, smoke.SHIP)
+
+
+@pytest.mark.parametrize(("fault", "check"), [("unsigned", "dsml_round_trip"), ("city", "dsml_named_choice"),
+                                              ("undeclared", "dsml_required_choice"), ("length", "dsml_json_schema")])
+def test_dsml_checks_fail_a_call_or_answer_that_is_subtly_wrong(fault, check):
+    fake = FakeFlare(fault=fault)
+    server, base = fake.serve()
+    try:
+        summary = load(WINDOW / "smoke.py").summary(load(WINDOW / "smoke.py").run(base, "m", dsml_trials=1))
+    finally:
+        server.shutdown()
+    assert summary[check] == "0/1", summary
+
+
+def test_smoke_cli_passes_a_conforming_server_and_refuses_negative_trials(tmp_path, monkeypatch):
+    smoke = load(WINDOW / "smoke.py")
+    fake = FakeFlare()
+    server, base = fake.serve()
+    try:
+        monkeypatch.setattr(sys, "argv", ["smoke.py", "--base", base, "--model", "m", "--out", str(tmp_path / "s.json"),
+                                          "--dsml-trials", "2"])
+        assert smoke.main() == 0, json.loads((tmp_path / "s.json").read_text())["summary"]
+        monkeypatch.setattr(sys, "argv", ["smoke.py", "--base", base, "--model", "m", "--out", str(tmp_path / "n.json"),
+                                          "--dsml-trials", "-1"])
+        with pytest.raises(SystemExit):
+            smoke.main()
+    finally:
+        server.shutdown()
+    assert not (tmp_path / "n.json").exists()
+
+
+@pytest.mark.parametrize("args", ["--help", "--dsml-trials 0", "--dsml-trials -3", "--dsml-trials 2 --out /tmp/x",
+                                  "--base http://elsewhere --dsml-trials 2"])
+def test_the_smoke_command_takes_only_a_trial_count_and_never_marks_a_pass_otherwise(tmp_path, args):
+    from tests.test_recovery import bash
+    r = bash(tmp_path, f"need_window() {{ :; }}; cmd_smoke {args}")
+    assert r.returncode != 0 and "smoke takes nothing or --dsml-trials N" in r.stderr
+    assert not list(tmp_path.rglob("smoke-ok"))

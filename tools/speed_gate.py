@@ -5,8 +5,11 @@
       A1=bench-a1.jsonl B1=bench-b1.jsonl B2=bench-b2.jsonl A2=bench-a2.jsonl [--json OUT] [--inject decode=-0.03]
 
 Design (pre-registered in the spec, never tuned on the data it judges):
-- Each bench file is one restart block of one arm (A = control, B = treatment), run in the order A B B A, so a
-  linear drift over the session cancels in the pairs (A1, B1) and (A2, B2).
+- Each bench file is one restart block of one arm (A = control, B = treatment), run in the registered order
+  (A B B A), so a linear drift over the session cancels in the pairs (A1, B1) and (A2, B2). Before any number
+  is looked at, the blocks must be that order, distinct receipts from distinct windows, with the same workload
+  manifest, the same cells and reps and the same prompts; every cell complete (no skipped row, exactly C
+  positive values) and checked for foreign requests. Anything else is INCONCLUSIVE.
 - A cell is one row of the matrix (prefill length x concurrency; decode task x sampler x concurrency). Its value
   in a block is the mean over that block's reps of the per-request mean (prefill tok/s, decode tok/s) or of the
   acceptance length 1 + accepted/drafts from that cell's own counter deltas.
@@ -15,18 +18,17 @@ Design (pre-registered in the spec, never tuned on the data it judges):
 - Noise is defined, not guessed from two pairs: noise_pct in the spec is the standard deviation of one block's
   score between restarts of the same recipe (sigma), measured on earlier receipts and replaced by each A/A
   calibration. A resampled interval over two pairs was far too narrow (an injected 3% loss passed), so the
-  standard error is sqrt(max(2 sigma^2, s^2) / n), s the observed spread of the pair differences: the larger
-  of the registered noise and what this session shows. The one-sided bounds are effect -/+ t * se, t the
-  Student quantile at 1 - alpha with the degrees of freedom of whichever noise was used (noise_df blocks - 1 for
-  the registered one, n - 1 for the session's), as arXiv 2610.23700 recommends for n <= 3 instead of a bootstrap.
+  half-width of the one-sided bounds is the larger of t(noise_df) * sqrt(2 sigma^2 / n) (registered noise) and
+  t(n - 1) * s / sqrt(n) (this session's spread s of the pair differences), Student quantiles at 1 - alpha, as
+  arXiv 2610.23700 recommends for n <= 3 instead of a bootstrap.
 - Verdict per endpoint, against its maximum tolerated regression m (never tighter than 0.5%):
     PASS          lower bound > -m      (non-inferior)
     REGRESSION    upper bound < -m      (a robust regression)
     INCONCLUSIVE  anything else, a missing metric, a failed cell, or fewer blocks than the spec asks for.
   Overall: ADOPT-OK only when every gated endpoint passes; REVERT on any regression; else INCONCLUSIVE,
   which blocks adoption.
-- A cell with any foreign request (flare_http_requests_total moved by more than the bench sent) fails, and so
-  does its endpoint. Per-cell figures, strata and context are reported but never pooled into the verdict.
+- A cell with any foreign request (flare_http_requests_total moved by more than the bench sent), or whose
+  count could not be read, fails, and so does the verdict. Strata and context are reported, never gated.
 """
 
 from __future__ import annotations
@@ -42,7 +44,9 @@ from pathlib import Path
 
 DEFAULT_SPEC = {
     "schema": 1,
-    "design": "ABBA, one restart per block; pairs (A1,B1) and (A2,B2)",
+    # The arm order, one restart (window) per block, fixed before the first restart: an INCONCLUSIVE result is
+    # not extended with more blocks (that would be optional stopping); the candidate is not adopted.
+    "design": "ABBA",
     "min_blocks_per_arm": 2,
     "alpha": 0.10,
     "noise_df": 5,
@@ -58,10 +62,9 @@ DEFAULT_SPEC = {
     # weighted toward 1; every length and task counts the same.
     "weights": {"concurrency": {"1": 0.55, "2": 0.2, "4": 0.15, "8": 0.1}},
     "strata": ["code", "prose", "structured"],
-    "stratum_gates": [],
     "rationale": {
-        "decode": "3%: the largest per-request decode loss an agent user would not notice in a session; the TODO's "
-                  "injected-regression test uses the same size, so a 3% loss can never pass",
+        "decode": "3%: the largest per-request decode loss an agent user would not notice in a session; an observed "
+                  "effect at the margin cannot pass, and a true loss at the margin passes with probability below alpha",
         "prefill": "2%: cold prefill is rare in agent traffic (97.8% prefix reuse) but sets time to first token for "
                    "a new session; 2% of a 128K prefill is under half a second",
         "acceptance": "3%: at batch 1 decode speed moves about in proportion to acceptance length, so the decode "
@@ -73,9 +76,13 @@ DEFAULT_SPEC = {
 }
 
 
-# One-sided Student t quantiles at 0.90 and 0.95 for 1-10 degrees of freedom; the normal quantile beyond.
-T_QUANTILE = {0.10: (3.078, 1.886, 1.638, 1.533, 1.476, 1.440, 1.415, 1.397, 1.383, 1.372),
-              0.05: (6.314, 2.920, 2.353, 2.132, 2.015, 1.943, 1.895, 1.860, 1.833, 1.812)}
+# One-sided Student t quantiles at 0.90 and 0.95 for 1-30 degrees of freedom; the normal quantile beyond.
+T_QUANTILE = {0.10: (3.078, 1.886, 1.638, 1.533, 1.476, 1.440, 1.415, 1.397, 1.383, 1.372, 1.363, 1.356, 1.350,
+                     1.345, 1.341, 1.337, 1.333, 1.330, 1.328, 1.325, 1.323, 1.321, 1.319, 1.318, 1.316, 1.315,
+                     1.314, 1.313, 1.311, 1.310),
+              0.05: (6.314, 2.920, 2.353, 2.132, 2.015, 1.943, 1.895, 1.860, 1.833, 1.812, 1.796, 1.782, 1.771,
+                     1.761, 1.753, 1.746, 1.740, 1.734, 1.729, 1.725, 1.721, 1.717, 1.714, 1.711, 1.708, 1.706,
+                     1.703, 1.701, 1.699, 1.697)}
 
 
 def t_quantile(alpha: float, df: int) -> float:
@@ -102,151 +109,188 @@ def check_spec(spec: dict) -> None:
         raise ValueError("an ABBA gate needs at least two blocks per arm")
     if spec["alpha"] not in T_QUANTILE or spec["noise_df"] < 1:
         raise ValueError("alpha must be 0.10 or 0.05, and noise_df at least 1")
+    if not any(endpoint["gated"] for endpoint in spec["endpoints"].values()):
+        raise ValueError("the spec gates no endpoint")
+    if not spec["design"] or set(spec["design"]) != {"A", "B"} or spec["design"].count("A") != spec["design"].count("B"):
+        raise ValueError("the design is a balanced sequence of A and B blocks, e.g. ABBA")
+    if spec["design"].count("A") < spec["min_blocks_per_arm"]:
+        raise ValueError("the design has fewer blocks per arm than min_blocks_per_arm")
 
 
 # --- reading receipts ---------------------------------------------------------------------------------
 
-def mean(values):
-    values = [v for v in values if v is not None]
-    return sum(values) / len(values) if values else None
+# Manifest fields that define the workload: every block of one verdict must carry the same values.
+WORKLOAD = ("schema", "engine", "seed", "model", "tokenizer_sha256", "temperature", "top_p", "reps", "decode_budget",
+            "warmup", "tasks", "max_model_len", "lengths", "concurrency")
+METRIC = {"prefill": "prefill_tok_s", "decode": "decode_tok_s"}
 
 
-def cell_values(path: Path) -> tuple[dict, dict, list]:
-    """One bench file -> ({endpoint: {cell: [value per rep]}}, {cell: context}, [failed cells])."""
-    out: dict = defaultdict(lambda: defaultdict(list))
-    context: dict = {}
-    failed = []
+def request_mean(requests, key, concurrency):
+    """The mean over a cell's requests, or None unless there are exactly `concurrency` positive finite values."""
+    values = [r.get(key) for r in requests]
+    if len(values) != concurrency or not all(isinstance(v, (int, float)) and math.isfinite(v) and v > 0
+                                             for v in values):
+        return None
+    return sum(values) / len(values)
+
+
+def read_block(path: Path) -> dict:
+    """One bench file -> its values per endpoint, cell and rep, plus everything the verdict checks first."""
+    block = {"values": defaultdict(lambda: defaultdict(dict)), "context": defaultdict(list), "failed": [],
+             "inputs": {}, "manifest": {}, "digest": hashlib.sha256(path.read_bytes()).hexdigest()}
     for line in path.read_text().splitlines():
         record = json.loads(line)
-        kind = record.get("kind")
-        if kind not in ("prefill", "decode") or record.get("skipped"):
+        if "manifest" in record:
+            block["manifest"] = record["manifest"]
             continue
-        conc = record["concurrency"]
+        kind = record.get("kind")
+        if kind not in METRIC:
+            continue
+        conc, rep = record["concurrency"], record.get("rep")
         if kind == "prefill":
             cell = f"prefill|L{record['length']}|C{conc}"
         else:  # receipts before the sampler field used top_p 0.95
             cell = f"decode|{record['task']}|{record.get('sampler', 'glm')}|C{conc}"
-        if record.get("foreign_requests"):
-            failed.append(f"{cell} rep {record.get('rep')}: {record['foreign_requests']} foreign request(s)")
-        context.setdefault(cell, record.get("context"))
+        where = f"{cell} rep {rep}"
+        if record.get("skipped"):
+            block["failed"].append(f"{where}: skipped ({record['skipped']})")
+            continue
+        if rep in block["values"][kind][cell]:
+            block["failed"].append(f"{where}: recorded twice")
+            continue
+        foreign = record.get("foreign_requests", "absent")
+        if foreign != 0:
+            block["failed"].append(f"{where}: " + (f"{foreign} foreign request(s)" if isinstance(foreign, int)
+                                                    else "contamination not checked"))
         requests = record.get("requests") or []
-        if kind == "prefill":
-            out["prefill"][cell].append(mean(r.get("prefill_tok_s") for r in requests))
-        else:
-            out["decode"][cell].append(mean(r.get("decode_tok_s") for r in requests))
-            out["acceptance"][cell].append(record.get("acceptance_length"))
-    return out, context, failed
+        block["inputs"][(cell, rep)] = sorted(str(r.get("input_sha256")) for r in requests)
+        block["context"][cell].append(record.get("context"))
+        block["values"][kind][cell][rep] = request_mean(requests, METRIC[kind], conc)
+        if kind == "decode":
+            block["values"]["acceptance"][cell][rep] = record.get("acceptance_length")
+    return block
 
 
 def weight(spec: dict, cell: str) -> float:
-    return float(spec["weights"]["concurrency"].get(cell.rsplit("|C", 1)[-1], 1.0))
+    conc = cell.rsplit("|C", 1)[-1]
+    if conc not in spec["weights"]["concurrency"]:
+        raise ValueError(f"{cell}: concurrency {conc} has no registered weight")
+    return float(spec["weights"]["concurrency"][conc])
 
 
 def block_score(spec: dict, cells: dict) -> float | None:
-    """Weighted geometric mean over cells of the mean over reps."""
+    """Weighted geometric mean over cells of the mean over reps; None if any value is missing or not positive."""
     total = acc = 0.0
     for cell, reps in sorted(cells.items()):
-        value = mean(reps)
-        if value is None or value <= 0:
+        values = list(reps.values())
+        if not values or any(not isinstance(v, (int, float)) or not v > 0 for v in values):
             return None
         w = weight(spec, cell)
         total += w
-        acc += w * math.log(value)
+        acc += w * math.log(sum(values) / len(values))
     return math.exp(acc / total) if total else None
 
 
 # --- the verdict --------------------------------------------------------------------------------------
 
+def design_problem(spec: dict, blocks: list[tuple[str, str]], read: list[dict]) -> str | None:
+    """Why these blocks are not one registered experiment, or None."""
+    arms = "".join(arm for arm, _ in blocks)
+    if arms != spec["design"] * (len(arms) // len(spec["design"])) or len(arms) < len(spec["design"]):
+        return f"arm order {arms} is not the registered {spec['design']} (repeated)"
+    if len({b["digest"] for b in read}) != len(read):
+        return "the same receipt is given twice"
+    windows = [b["manifest"].get("window") for b in read]
+    if None in windows or len(set(windows)) != len(windows):
+        return "each block must come from its own window (restart): manifest window labels missing or repeated"
+    for key in WORKLOAD:
+        if len({json.dumps(b["manifest"].get(key), sort_keys=True) for b in read}) != 1:
+            return f"the workload differs between blocks ({key})"
+    m = read[0]["manifest"]
+    if not all(isinstance(m.get(k), list) and m[k] for k in ("lengths", "concurrency", "tasks")) \
+            or not isinstance(m.get("top_p"), dict) or not isinstance(m.get("reps"), int):
+        return "the manifest does not state the full matrix (lengths, concurrency, tasks, samplers, reps)"
+    expected = {("prefill", f"prefill|L{n}|C{c}", r) for n in m["lengths"] for c in m["concurrency"]
+                for r in range(m["reps"])}
+    expected |= {(kind, f"decode|{t}|{s}|C{c}", r) for kind in ("decode", "acceptance") for t in m["tasks"]
+                 for s in m["top_p"] for c in m["concurrency"] for r in range(m["reps"])}
+    for b in read:
+        keys = {(kind, cell, rep) for kind, cells in b["values"].items() for cell, reps in cells.items()
+                for rep in reps}
+        if keys != expected:
+            gap = sorted(expected - keys)[:1] or sorted(keys - expected)[:1]
+            return f"a block does not hold the full registered matrix (first difference: {gap})"
+    if any(b["inputs"] != read[0]["inputs"] for b in read):
+        return "the prompts differ between blocks"
+    return None
+
+
 def pairs_of(blocks: list[tuple[str, str]]) -> list[tuple[int, int]]:
     """Order-preserving pairs of the i-th A with the i-th B (ABBA -> (A1,B1), (A2,B2))."""
     a = [i for i, (arm, _) in enumerate(blocks) if arm == "A"]
     b = [i for i, (arm, _) in enumerate(blocks) if arm == "B"]
-    return list(zip(a, b, strict=False))
+    return list(zip(a, b, strict=True))
 
 
-def endpoint_verdict(spec, name, per_block, pair_index):
+def endpoint_verdict(spec, name, cells, pair_index):
+    """cells: per block, {cell: {rep: value}} of this endpoint."""
     endpoint = spec["endpoints"][name]
     margin = endpoint["margin_pct"] / 100
-    cells = [per_block[i].get(name) or {} for i in range(len(per_block))]
-    common = set.intersection(*(set(c) for c in cells)) if cells else set()
-    if not common:
-        return {"verdict": "INCONCLUSIVE", "why": "no measurements"}
-    missing = sorted(c for c in common if any(v is None for block in cells for v in block[c]))
-    if missing:
-        return {"verdict": "INCONCLUSIVE", "why": f"missing values in {len(missing)} cell(s), e.g. {missing[0]}"}
-    cells = [{c: block[c] for c in common} for block in cells]
-
     scores = [block_score(spec, block) for block in cells]
-    if any(score is None for score in scores):
-        return {"verdict": "INCONCLUSIVE", "why": "a block has a zero or missing score"}
+    if not cells[0] or any(score is None for score in scores):
+        return {"verdict": "INCONCLUSIVE", "why": "a block has a missing, partial or non-positive value"}
     per_pair = [math.log(scores[ib] / scores[ia]) for ia, ib in pair_index]
     n = len(per_pair)
     point = sum(per_pair) / n
     sigma = endpoint["noise_pct"] / 100
-    spread = statistics.variance(per_pair) if n > 1 else 0.0
-    session = spread > 2 * sigma ** 2
-    se = math.sqrt(max(2 * sigma ** 2, spread) / n)
-    t = t_quantile(spec["alpha"], n - 1 if session else spec["noise_df"])
-    lo, hi = point - t * se, point + t * se
+    # The wider of the registered noise (its own degrees of freedom) and this session's spread (n - 1).
+    registered = t_quantile(spec["alpha"], spec["noise_df"]) * math.sqrt(2 * sigma ** 2 / n)
+    session = t_quantile(spec["alpha"], n - 1) * math.sqrt(statistics.variance(per_pair) / n) if n > 1 else 0.0
+    half = max(registered, session)
+    lo, hi = point - half, point + half
     pct = lambda x: round(100 * (math.exp(x) - 1), 2)
     result = {"effect_pct": pct(point), "lower_pct": pct(lo), "upper_pct": pct(hi), "margin_pct": endpoint["margin_pct"],
-              "se_pct": round(100 * se, 2), "t": t, "noise_source": "session" if session else "registered",
-              "per_pair_pct": [pct(d) for d in per_pair], "cells": len(common)}
+              "half_width_pct": round(100 * half, 2), "noise_source": "session" if session > registered else "registered",
+              "per_pair_pct": [pct(d) for d in per_pair], "cells": len(cells[0])}
     if math.log(1 - margin) < lo:
         result["verdict"] = "PASS"
     elif hi < math.log(1 - margin):
         result["verdict"] = "REGRESSION"
     else:
         result["verdict"] = "INCONCLUSIVE"
-        result["why"] = "the interval crosses the margin: too little precision to call it (add blocks)"
+        result["why"] = "the interval crosses the margin: too little precision to call it"
     return result
-
-
-def strata(spec, per_block, pair_index):
-    """Per-task decode and acceptance effects (reported, never pooled into the verdict)."""
-    out = {}
-    for task in spec["strata"]:
-        for name in ("decode", "acceptance"):
-            sub = [{name: {c: v for c, v in (block.get(name) or {}).items() if f"|{task}|" in c}} for block in per_block]
-            if all(s[name] for s in sub):
-                out[f"{name}:{task}"] = endpoint_verdict(spec, name, sub, pair_index)
-    return out
 
 
 def verdict(spec: dict, blocks: list[tuple[str, str]], inject: dict | None = None) -> dict:
     check_spec(spec)
-    per_block, failed, contexts = [], [], []
-    for arm, path in blocks:
-        values, context, bad = cell_values(Path(path))
-        if arm == "B" and inject:
+    read = [read_block(Path(path)) for _, path in blocks]
+    if inject:  # testing only: scale arm B's values
+        for (arm, _), block in zip(blocks, read, strict=True):
             for name, change in inject.items():
-                for cell in values.get(name, {}):
-                    values[name][cell] = [None if v is None else v * (1 + change) for v in values[name][cell]]
-        per_block.append(values)
-        failed.extend(f"{arm} {Path(path).name}: {b}" for b in bad)
-        contexts.append({"arm": arm, "file": Path(path).name, "context": context})
-    counts = {arm: sum(1 for a, _ in blocks if a == arm) for arm in ("A", "B")}
-    pair_index = pairs_of(blocks)
-    endpoints = {}
+                for reps in block["values"][name].values() if arm == "B" else ():
+                    for rep, v in reps.items():
+                        reps[rep] = None if v is None else v * (1 + change)
+    failed = [f"{arm} {Path(path).name}: {f}" for (arm, path), b in zip(blocks, read, strict=True) for f in b["failed"]]
+    problem = "; ".join(filter(None, [design_problem(spec, blocks, read),
+                                      f"{len(failed)} failed cell(s): {failed[0]}" if failed else None]))
+    endpoints, strata = {}, {}
     for name, endpoint in spec["endpoints"].items():
-        if min(counts.values()) < spec["min_blocks_per_arm"]:
-            endpoints[name] = {"verdict": "INCONCLUSIVE", "why": f"blocks per arm {counts}, the spec needs "
-                                                                f"{spec['min_blocks_per_arm']}"}
-        elif failed:
-            endpoints[name] = {"verdict": "INCONCLUSIVE", "why": f"{len(failed)} failed cell(s): {failed[0]}"}
+        if problem:
+            endpoints[name] = {"verdict": "INCONCLUSIVE", "why": problem}
         else:
-            endpoints[name] = endpoint_verdict(spec, name, per_block, pair_index)
+            endpoints[name] = endpoint_verdict(spec, name, [b["values"][name] for b in read], pairs_of(blocks))
+            for task in spec["strata"]:  # reported only, never part of the verdict
+                sub = [{c: r for c, r in b["values"][name].items() if f"|{task}|" in c} for b in read]
+                if name in ("decode", "acceptance") and sub[0]:
+                    strata[f"{name}:{task}"] = endpoint_verdict(spec, name, sub, pairs_of(blocks))
         endpoints[name]["gated"] = endpoint["gated"]
-    for stratum in spec.get("stratum_gates", []):
-        endpoints[f"decode:{stratum}"] = strata(spec, per_block, pair_index).get(f"decode:{stratum}",
-                                                                                  {"verdict": "INCONCLUSIVE",
-                                                                                   "why": "stratum missing"})
-        endpoints[f"decode:{stratum}"]["gated"] = True
     gated = [e["verdict"] for e in endpoints.values() if e["gated"]]
     overall = ("REVERT" if "REGRESSION" in gated else "ADOPT-OK" if all(v == "PASS" for v in gated) else "INCONCLUSIVE")
     return {"spec_sha256": spec_digest(spec), "blocks": [f"{a}={Path(p).name}" for a, p in blocks], "overall": overall,
-            "endpoints": endpoints, "strata": strata(spec, per_block, pair_index), "failed_cells": failed,
-            "injected": inject or {}, "context": contexts}
+            "endpoints": endpoints, "strata": strata, "failed_cells": failed, "injected": inject or {},
+            "context": [{"arm": arm, "file": Path(path).name, "context": dict(b["context"])}
+                        for (arm, path), b in zip(blocks, read, strict=True)]}
 
 
 def markdown(result: dict) -> str:
@@ -270,7 +314,7 @@ def main(argv=None) -> int:
     s.add_argument("--out", type=Path, required=True)
     v = sub.add_parser("verdict")
     v.add_argument("--spec", type=Path, required=True)
-    v.add_argument("--expect-sha256", help="refuse a spec whose digest differs from the one registered")
+    v.add_argument("--expect-sha256", required=True, help="the digest registered before the first restart")
     v.add_argument("--json", type=Path)
     v.add_argument("--inject", default="", help="testing only: endpoint=fraction applied to B, e.g. decode=-0.03")
     v.add_argument("blocks", nargs="+", help="ARM<n>=bench.jsonl in run order, e.g. A1=... B1=... B2=... A2=...")
@@ -282,7 +326,7 @@ def main(argv=None) -> int:
         print(spec_digest(DEFAULT_SPEC))
         return 0
     spec = json.loads(args.spec.read_text())
-    if args.expect_sha256 and spec_digest(spec) != args.expect_sha256:
+    if spec_digest(spec) != args.expect_sha256:
         parser.error(f"spec digest {spec_digest(spec)} is not the registered {args.expect_sha256}")
     blocks = []
     for item in args.blocks:

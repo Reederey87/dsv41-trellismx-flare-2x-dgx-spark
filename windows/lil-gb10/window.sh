@@ -517,10 +517,18 @@ cmd_identity() {
     log "identity recorded"
 }
 
-cmd_smoke() {
+cmd_smoke() {  # [--dsml-trials N]: only that option passes through, so the target and receipt stay fixed
+    local extra=()
+    case $# in
+        0) ;;
+        2) [[ $1 == --dsml-trials && $2 =~ ^[1-9][0-9]*$ ]] || die "smoke takes nothing or --dsml-trials N (N >= 1)"
+           extra=("$1" "$2") ;;
+        *) die "smoke takes nothing or --dsml-trials N (N >= 1)" ;;
+    esac
     need_window
     rm -f "$STATE/smoke-ok"
-    /usr/bin/python3 "$KIT/smoke.py" --base "http://127.0.0.1:$API_PORT" --model "$SERVED_NAME" --out "$STATE/smoke.json" "$@"
+    /usr/bin/python3 "$KIT/smoke.py" --base "http://127.0.0.1:$API_PORT" --model "$SERVED_NAME" --out "$STATE/smoke.json" \
+        ${extra[@]+"${extra[@]}"}
     touch "$STATE/smoke-ok"
 }
 

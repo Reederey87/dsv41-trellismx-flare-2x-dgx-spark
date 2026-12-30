@@ -158,7 +158,10 @@ def main():
                 "tokenizer_sha256": hashlib.sha256(args.tokenizer.read_bytes()).hexdigest(),
                 "temperature": 1.0, "top_p": {name: SAMPLERS[name] for name in samplers},
                 "slot_cap": args.slot_cap, "warmup": args.warmup, "tasks": [t for t, _ in TASKS],
+                "window": args.out.resolve().parent.name,
                 "reps": args.reps, "decode_budget": args.decode_tokens,
+                "lengths": [int(x) for x in args.lengths.split(",")],
+                "concurrency": [int(x) for x in args.concurrency.split(",")],
                 "foreign_requests_definition": "flare_http_requests_total delta minus the requests the cell sent",
                 "decode_rate_definition": "completion_tokens / (stream_end - first_output); includes first burst",
                 "p99_itl_definition": "p99 gap between non-empty SSE chunks (a chunk may carry several tokens)",
@@ -198,8 +201,13 @@ def main():
             except (OSError, http.client.HTTPException) as error:
                 return error
 
-        def requests_seen(raw):  # generation and token-count requests; /metrics itself is not counted
-            return None if isinstance(raw, Exception) else metric_sum(raw, "flare_http_requests_total")
+        def total(raw, name):  # an optional counter: None when unreadable, never fatal
+            if isinstance(raw, Exception):
+                return None
+            try:
+                return metric_sum(raw, name)
+            except ValueError:
+                return None
 
         def metrics(raw):  # optional evidence: a failure is recorded, never fatal to the run
             if isinstance(raw, Exception):
@@ -217,16 +225,17 @@ def main():
             before = scrape()
             rows, wall = batch(route, bodies)
             after = scrape()
-            seen = [requests_seen(before), requests_seen(after)]
-            foreign = None if None in seen else round(seen[1] - seen[0]) - len(bodies)
+            # Generation and token-count requests; /metrics itself is not counted. A reset or unreadable counter
+            # leaves contamination unchecked (None), which the gate treats as a failed cell.
+            seen = [total(raw, "flare_http_requests_total") for raw in (before, after)]
+            foreign = None if None in seen or seen[1] < seen[0] else round(seen[1] - seen[0]) - len(bodies)
             extra = {"context": context, "foreign_requests": foreign}
             if foreign is None:
-                extra["foreign_note"] = "flare_http_requests_total unavailable: contamination not checked"
-            gpu = [None if isinstance(r, Exception) else (metric_sum(r, "flare_speculative_gpu_nanoseconds_total"),
-                                                         metric_sum(r, "flare_speculative_rounds_total"))
-                   for r in (before, after)]
-            if None not in gpu and None not in gpu[0] + gpu[1] and gpu[1][1] > gpu[0][1]:
-                extra["gpu_ms_per_round"] = (gpu[1][0] - gpu[0][0]) / (gpu[1][1] - gpu[0][1]) / 1e6
+                extra["foreign_note"] = "flare_http_requests_total unreadable or reset: contamination not checked"
+            ns = [total(raw, "flare_speculative_gpu_nanoseconds_total") for raw in (before, after)]
+            rounds = [total(raw, "flare_speculative_rounds_total") for raw in (before, after)]
+            if None not in ns + rounds and ns[1] >= ns[0] and rounds[1] > rounds[0]:
+                extra["gpu_ms_per_round"] = (ns[1] - ns[0]) / (rounds[1] - rounds[0]) / 1e6
             return rows, wall, before, after, extra
 
         def warm_up():
