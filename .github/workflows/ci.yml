@@ -1,0 +1,34 @@
+# Kit checks on Linux with bash 5 and GNU tools, the same as the nodes (TODO M-2). The Mac's /usr/bin/bash
+# is 3.2, so tests that need bash 4 (mapfile) or GNU find/stat run only here.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: latest-known
+          require-checksums: true
+      - name: Install
+        run: uv sync --locked
+      - name: Syntax of every script
+        run: for f in windows/lil-gb10/*.sh; do bash -n "$f"; done
+      - name: shellcheck
+        run: shellcheck -x windows/lil-gb10/*.sh
+      - name: ruff
+        run: uv run ruff check .
+      - name: pytest
+        run: uv run pytest -q

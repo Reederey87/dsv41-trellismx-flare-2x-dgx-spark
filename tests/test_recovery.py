@@ -20,7 +20,7 @@ GIB = 1 << 30
 PRELUDE = r"""
 set -euo pipefail
 source "$WINDOW_SH"
-R="$TMP"; LABEL_FILE=$R/windows/current; KG=$R/production/known-good; EXP=$R/production/experiment
+R="$TMP"; LABEL_FILE=$R/windows/current; KG=$R/production/known-good; EXP=$R/production/experiment; ATTN=$R/production/attention
 KIT=$R/kit/known; SELF=$KIT/window.sh; BIN=$R/bin/flare; HOME=$R/home
 mkdir -p "$R/windows" "$R/production" "$R/state" "$KIT" "$HOME"
 : > "$SELF"; echo RECOVERY_FORMAT=1 > "$KIT/window.conf"
@@ -65,13 +65,12 @@ def exists(tmp_path: Path, rel: str) -> bool:
 
 FACTS = r"""
 node_facts() {
-    printf 'bin=%s\npublisher=%s\nmin_free_kbytes=%s\ndisk_free_gb=500\ncores_gb=0\nconfig=c\nkernel=k\ndriver=d\nstray=0\n' \
-        "$FLARE_EXE_SHA256" "$PUBLISHER_JSON_SHA256" "$MIN_FREE_KBYTES"
+    printf 'bin=%s\npublisher=%s\nmin_free_kbytes=%s\ndisk_free_gb=%s\ncores_gb=%s\nconfig=%s\nkernel=k\ndriver=d\nstray=0\n' \
+        "$FLARE_EXE_SHA256" "$PUBLISHER_JSON_SHA256" "$MIN_FREE_KBYTES" "${DISK_FREE:-500}" "${CORES_GB:-0}" "${NODE_CFG:-$CFG}"
 }
 peer_fn() { node_facts; }
 cp() { if [[ $1 == /proc/* ]]; then echo boot-1 > "$2"; else command cp "$@"; fi; }
 systemctl() { call systemctl "$@"; [[ $* != *show* ]] || echo inactive; }
-fence_glm() { call fence_glm; }
 armed_kit() { cat "$R/state/armed" 2>/dev/null; }
 """
 
@@ -81,7 +80,7 @@ def test_fence_refuses_a_wrong_kernel_reserve_on_one_node(tmp_path):
                                 "cmd_fence")
     assert r.returncode == 1 and "not fencing: vm.min_free_kbytes" in r.stderr  # a failure, not a refusal (3)
     assert not [p for p in (tmp_path / "windows").iterdir() if p.name.startswith("lil-")]
-    assert not any(c.startswith(("systemd-run", "fence_glm")) for c in calls(tmp_path))
+    assert not any(c.startswith("systemd-run") for c in calls(tmp_path))
 
 
 def test_fence_opens_a_window_that_records_its_kit_when_both_nodes_agree(tmp_path):
@@ -90,7 +89,7 @@ def test_fence_opens_a_window_that_records_its_kit_when_both_nodes_agree(tmp_pat
     label = (tmp_path / "windows" / "current").read_text().strip()
     state = tmp_path / "windows" / label
     assert (state / "kit").read_text().strip() == f"{tmp_path}/kit/known" and (state / "fenced").exists()
-    assert "fence_glm" in calls(tmp_path)
+    assert any(c.startswith("systemd-run --user --collect --unit dsv41-lil-deadline") for c in calls(tmp_path))
 
 
 @pytest.mark.parametrize(("setup", "message"), [
@@ -107,7 +106,7 @@ def test_fence_refusals_exit_3_and_touch_nothing(tmp_path, setup, message):
     env = {"FLOCK_RC": "1"} if "lock" in message else {}
     r = bash(tmp_path, FACTS + setup + "cmd_fence", **env)
     assert r.returncode == 3 and message in r.stderr
-    assert not any(c.startswith(("systemd-run", "fence_glm", "peer")) for c in calls(tmp_path))
+    assert not any(c.startswith(("systemd-run", "peer")) for c in calls(tmp_path))
     assert not [p for p in (tmp_path / "windows").iterdir() if p.name.startswith("lil-")]
 
 
@@ -860,12 +859,13 @@ def test_a_hand_started_fence_closes_the_gate_first_and_refuses_when_it_cannot(t
     r = bash(tmp_path, body + 'cmd_fence')
     assert r.returncode == 0, r.stderr
     log = calls(tmp_path)
-    assert log.index("systemctl --user stop dsv41-ingress.socket dsv41-ingress.service") < log.index("fence_glm")
+    assert log.index("systemctl --user stop dsv41-ingress.socket dsv41-ingress.service") < next(
+        i for i, c in enumerate(log) if c.startswith("systemd-run --user --collect --unit dsv41-lil-deadline"))
     (tmp_path / "windows" / "current").unlink()
     (tmp_path / "calls").unlink()
     r = bash(tmp_path, body + 'ss() { echo LISTEN; }; cmd_fence')
     assert r.returncode == 3 and "client gate did not close" in r.stderr
-    assert not any(c.startswith(("systemd-run", "fence_glm")) for c in calls(tmp_path))
+    assert not any(c.startswith("systemd-run") for c in calls(tmp_path))
 
 
 def test_an_automatic_fence_refuses_after_a_night_stop(tmp_path):

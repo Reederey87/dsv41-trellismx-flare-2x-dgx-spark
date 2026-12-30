@@ -1,0 +1,3 @@
+[paths]
+hub_cache = "/home/nvidia/dsv41-flare/hf"
+core_cache = "/home/nvidia/dsv41-flare/cores"

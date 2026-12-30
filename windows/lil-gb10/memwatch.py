@@ -14,10 +14,18 @@ over 4 GiB, or any watchdog error. The fall-rate rule (projected to cross --rate
 creates it after /health), so the startup ramp cannot trip it; with --rate-mode shadow it only logs
 "would_fire". Memory pressure (PSI) is recorded and warns; it never kills. With --worker (head only) it also follows the worker
 watchdog's log over ssh: a worker breach, or no new worker sample for --lost-s seconds, is a
-breach here too, and the head queues `window.sh abort` in its own transient unit.
+breach here too, and the head queues `window.sh abort` in its own transient unit. The worker's
+"would_fire" lines reach the head's log as "worker_would_fire" (TODO P1-13b).
+
+Receipts (TODO P0-7, P1-13b): each written line also carries the raw MemAvailable and the node's
+cumulative swap-out count (pswpout, /proc/vmstat). With --max-bytes the watchdog rotates its own
+log: the full file becomes <out>.1 (replacing the previous one) and a new <out> starts, so a log
+never exceeds about twice --max-bytes. The writer rotates itself, so no reader has to reopen
+anything: `tail -F` (the follower) and the supervisor's freshness check both follow the name.
 """
 import argparse
 import json
+import os
 import subprocess
 import threading
 import time
@@ -49,6 +57,38 @@ def available(values):
     """MemAvailable, less driver memory the kernel books as reclaimable (KReclaimable above SReclaimable)."""
     hidden = values.get("KReclaimable", 0) - values.get("SReclaimable", 0)
     return values["MemAvailable"] - max(0, hidden)
+
+
+def pswpout(text):
+    """/proc/vmstat -> the cumulative number of pages swapped out (None when the line is missing)."""
+    for line in text.splitlines():
+        name, _, value = line.partition(" ")
+        if name == "pswpout":
+            return int(value)
+    return None
+
+
+class RotatingLog:
+    """Append-only JSONL receipt that rotates itself past max_bytes (0 = never); best effort like before."""
+
+    def __init__(self, path, max_bytes=0):
+        self.path, self.max_bytes = path, max_bytes
+        self.handle = None
+        self.size = 0
+
+    def write(self, line):
+        if self.handle is None:
+            self.handle = self.path.open("a")
+            self.size = self.handle.tell()
+        if self.max_bytes and self.size > 0 and self.size + len(line) > self.max_bytes:
+            self.handle.close()
+            self.handle = None
+            os.replace(self.path, self.path.with_name(self.path.name + ".1"))
+            self.handle = self.path.open("a")
+            self.size = 0
+        self.handle.write(line)
+        self.handle.flush()
+        self.size += len(line)
 
 
 def psi(text):
@@ -126,6 +166,7 @@ class WorkerFollower:
         self.last_at = None
         self.breach = None
         self.avail = None
+        self.would_fire = 0  # worker "would_fire" lines not yet reported by the head
         self.lock = threading.Lock()
 
     def feed(self, line):
@@ -139,8 +180,16 @@ class WorkerFollower:
                 return
             self.last_seq, self.last_at = seq, self.clock()
             self.avail = record.get("avail_gib")
+            if record.get("would_fire"):
+                self.would_fire += 1
             if record.get("breach"):
                 self.breach = record["breach"]
+
+    def take_would_fire(self):
+        """Worker would_fire lines seen since the last call (the head writes them into its own log)."""
+        with self.lock:
+            count, self.would_fire = self.would_fire, 0
+            return count
 
     def verdict(self, lost_s):
         """Returns (fresh, breach reason or None)."""
@@ -208,6 +257,7 @@ def main():
     parser.add_argument("--rate-floor-gib", type=float, default=5)
     parser.add_argument("--rate-horizon-s", type=float, default=2)
     parser.add_argument("--rate-mode", choices=("off", "shadow", "enforce"), default="shadow")
+    parser.add_argument("--max-bytes", type=int, default=0, help="rotate the log past this size (0 = never)")
     args = parser.parse_args()
     if not 0.1 <= args.interval <= 1:
         parser.error("--interval must be between 0.1 and 1 s")
@@ -222,12 +272,13 @@ def main():
         follower = WorkerFollower(args.worker, args.worker_log)
         threading.Thread(target=follower.run, daemon=True).start()
     seq = 0
-    output = None
+    output = RotatingLog(args.out, args.max_bytes)
     while True:
         reason, record = None, {"seq": seq, "time": datetime.now(UTC).isoformat()}
         try:
             values = parse(Path("/proc/meminfo").read_text())
             record["avail_gib"] = round(available(values) / GIB, 3)
+            record["memavailable_gib"] = round(values["MemAvailable"] / GIB, 3)
             reason = gate.observe(values)
             record["lowest_gib"] = round(gate.lowest / GIB, 3)
             if args.rate_mode != "off":
@@ -241,6 +292,9 @@ def main():
                 fresh, worker_reason = follower.verdict(args.lost_s)
                 record["worker_fresh"] = fresh
                 record["worker_avail_gib"] = follower.avail
+                worker_would_fire = follower.take_would_fire()
+                if worker_would_fire:
+                    record["worker_would_fire"] = worker_would_fire
                 reason = reason or worker_reason
         except Exception as error:  # noqa: BLE001 - any watchdog fault must fail closed
             reason = f"watchdog-error-{type(error).__name__}"
@@ -251,17 +305,19 @@ def main():
                 record["warn"] = "memory-pressure"
         except (OSError, ValueError):
             pass
+        try:  # swap-out is advisory evidence for the report, never a trip on its own
+            record["pswpout"] = pswpout(Path("/proc/vmstat").read_text())
+        except (OSError, ValueError):
+            pass
         record["breach"] = reason
         killed = kill_rank(args.rank_unit) if reason else None  # act first; receipts can block
         if reason:
             record["killed"] = killed
-        if seq % per_line == 0 or reason or "would_fire" in record or "warn" in record:
+        if seq % per_line == 0 or reason or "would_fire" in record or "worker_would_fire" in record or "warn" in record:
             try:
-                output = output or args.out.open("a")
                 output.write(json.dumps(record) + "\n")
-                output.flush()
             except OSError:
-                pass  # receipts are best effort; protection is not
+                output.handle = None  # reopened at the next line; receipts are best effort, protection is not
         if reason:
             # A failed kill must not keep this watchdog alive: its exit stops the rank via BindsTo.
             queued = (queue_abort(args.window, reason, args.label, *((3, 30) if killed else (1, 5)))
