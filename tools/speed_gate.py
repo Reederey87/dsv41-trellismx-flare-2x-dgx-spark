@@ -11,18 +11,29 @@ Design (pre-registered in the spec, never tuned on the data it judges):
   distinct receipts from distinct windows and server starts, with the same workload
   manifest, the same cells and reps and the same prompts; every cell complete (no skipped row, exactly C
   positive values) and checked for foreign requests. Anything else is INCONCLUSIVE.
-- A cell is one row of the matrix (prefill length x concurrency; decode task x sampler x concurrency). Its value
-  in a block is the mean over that block's reps of the per-request mean (prefill tok/s, decode tok/s) or of the
-  acceptance length 1 + accepted/drafts from that cell's own counter deltas.
-- An endpoint's block score is the weighted geometric mean of its cells (weights frozen in the spec). The effect
-  is the mean over n pairs of d = log(B score / A score), reported as a percentage.
-- Noise is defined, not guessed from two pairs: noise_pct in the spec is the standard deviation of one block's
-  score between restarts of the same recipe (sigma), measured on earlier receipts and replaced by each A/A
-  calibration. A resampled interval over two pairs was far too narrow (an injected 3% loss passed), so the
-  half-width of the one-sided bounds is the larger of t(noise_df) * sqrt(2 sigma^2 / n) (registered noise) and
-  t(n - 1) * s / sqrt(n) (this session's spread s of the pair differences), Student quantiles at 1 - alpha, as
-  arXiv 2610.23700 recommends for n <= 3 instead of a bootstrap. alpha is a nominal upper bound: with two
-  pairs and the registered noise, a true loss at the margin passes about 3% of the time (simulated).
+- A cell is one row of the matrix (prefill length x concurrency; decode task x sampler x concurrency). Each
+  endpoint has one block score, chosen so that sampled-text noise averages out (window 1 of 12-30: the same
+  server never repeats an output, and acceptance follows the text):
+    prefill     the weighted geometric mean over cells of the mean prefill tok/s (concurrency 1 weighs most);
+    decode      the geometric mean of every decode request's tok/s (each sequence counts once);
+    decode_c1   the same over the concurrency-1 requests only (the bench runs extra batch-1 reps): live traffic
+                is 95% batch 1, and the all-sequence score gives batch 1 too little weight to protect it;
+    acceptance  pooled over every decode cell: 1 + sum(accepted) / sum(drafts), each draft-bearing request round
+                weighted once (AIPerf's token-weighted acceptance), never a mean of per-cell ratios;
+    step_c1     reported, not gated: concurrency-1 verification rounds per client-visible decode second,
+                sum(rounds) / sum(decode time). It separates a step-speed change from an acceptance change; it
+                is not a pure compute measure (adaptive draft depth follows the text).
+  The effect is the mean over n pairs of d = log(B score / A score), reported as a percentage.
+- Noise is registered in the spec: noise_pct is the standard deviation of one block's score between restarts
+  of the same recipe (sigma), with its degrees of freedom, measured on earlier receipts and replaced by each A/A
+  calibration. The pair variance is pooled from the registered value (2 sigma^2, noise_df) and this session's
+  spread of the pair differences (s^2, n - 1), and the half-width of the one-sided bounds is
+  t(noise_df + n - 1) * sqrt(pooled / n) at 1 - alpha. This is exact only if the registered noise and the
+  session's share one variance; if the session is noisier, a true loss at the margin passes more often than
+  alpha (two pairs, 7 df: about 8% at the registered noise, 16% at 1.5 times, 21% at twice it). So the noise is
+  recalibrated on the frozen workload before each window, and a session whose pairs disagree by more than
+  session_noise_max_ratio times the registered pair spread is INCONCLUSIVE: a fixed threshold, which an
+  unchanged arm crosses about 1% of the time at 7 df and 4% at 3 df (two pairs).
 - Verdict per endpoint, against its maximum tolerated regression m (never tighter than 0.5%):
     PASS          lower bound > -m      (non-inferior)
     REGRESSION    upper bound < -m      (a robust regression)
@@ -30,7 +41,8 @@ Design (pre-registered in the spec, never tuned on the data it judges):
   Overall: ADOPT-OK only when every gated endpoint passes; REVERT on any regression; else INCONCLUSIVE,
   which blocks adoption.
 - A cell with any foreign request (flare_http_requests_total moved by more than the bench sent), or whose
-  count could not be read, fails, and so does the verdict. Strata and context are reported, never gated.
+  count could not be read, fails, and so does the verdict. Strata (per task, per concurrency) are reported as
+  effects only, with no bounds or verdict: their noise is not calibrated. Context is reported, never gated.
 """
 
 from __future__ import annotations
@@ -45,36 +57,49 @@ import sys
 from collections import defaultdict
 from pathlib import Path
 
+SCHEMA = 3  # 3: decode_c1 gated, step_c1 reported only; a schema-2 spec gates no batch-1 decode
 DEFAULT_SPEC = {
-    "schema": 1,
+    "schema": SCHEMA,
     # The arm order, one restart (window) per block, fixed before the first restart: an INCONCLUSIVE result is
     # not extended with more blocks (that would be optional stopping); the candidate is not adopted.
     "design": "ABBA",
     "min_blocks_per_arm": 2,
     "alpha": 0.10,
-    "noise_df": 5,
-    # Block-to-block standard deviation of the score, same recipe, between restarts: six full receipts of the
-    # LIL 2.65 recipe on Flare v0.7.11, 12-26 and 12-27 (200-token decode, 3 reps). Replace with the A/A
-    # calibration of the next window before freezing its spec.
+    "session_noise_max_ratio": 3.5,
+    # sigma of one block's score between restarts, same recipe. decode, acceptance and step_c1: pooled over the
+    # five full receipts of 12-26/27 (200 tokens) and the four blocks of window 1 on 12-30 (512 tokens, identical
+    # serving argv), 7 degrees of freedom, rounded up. decode_c1: a projection, 3.23% at 6-9 batch-1 sequences per
+    # block (7 df) scaled to the bench's 48 (6 tasks x 8 reps). prefill: window 1 measured 0.48% (3 df); the
+    # older 1.1% is kept as the larger. None of these is a calibration of the six-task workload: replace them
+    # with its A/A calibration before freezing a spec that decides an engine change.
     "endpoints": {
-        "prefill": {"metric": "prefill_tok_s", "margin_pct": 2.0, "noise_pct": 1.1, "gated": True},
-        "decode": {"metric": "decode_tok_s", "margin_pct": 3.0, "noise_pct": 1.4, "gated": True},
-        "acceptance": {"metric": "acceptance_length", "margin_pct": 3.0, "noise_pct": 1.9, "gated": True},
+        "prefill": {"score": "cells", "margin_pct": 2.0, "noise_pct": 1.1, "noise_df": 3, "gated": True},
+        "decode": {"score": "sequences", "margin_pct": 3.0, "noise_pct": 0.6, "noise_df": 7, "gated": True},
+        "acceptance": {"score": "pooled", "margin_pct": 3.0, "noise_pct": 1.3, "noise_df": 7, "gated": True},
+        "decode_c1": {"score": "sequences", "concurrency": [1], "margin_pct": 3.0, "noise_pct": 1.4, "noise_df": 7,
+                      "gated": True},
+        "step_c1": {"score": "round_rate", "concurrency": [1], "margin_pct": 3.0, "noise_pct": 1.2, "noise_df": 7,
+                    "gated": False},
     },
-    # Real traffic (TODO "Live counters, 12-29"): 95% of speculative programs run at batch 1, so concurrency is
-    # weighted toward 1; every length and task counts the same.
+    # Prefill cells only. Real traffic (TODO "Live counters, 12-29"): 95% of speculative programs run at batch 1,
+    # so concurrency is weighted toward 1; every length counts the same. decode_c1 carries batch 1 for decode.
     "weights": {"concurrency": {"1": 0.55, "2": 0.2, "4": 0.15, "8": 0.1}},
-    "strata": ["code", "prose", "structured"],
+    "strata": {"decode": ["task", "concurrency"], "acceptance": ["task", "concurrency"]},
     "rationale": {
         "decode": "3%: the largest per-request decode loss an agent user would not notice in a session; an observed "
-                  "effect at the margin cannot pass, and a true loss at the margin passes with probability below alpha",
+                  "effect at the margin cannot pass, and a true loss at the margin passes with probability nominally "
+                  "controlled at alpha under the common-variance model (more often when the session is noisier)",
         "prefill": "2%: cold prefill is rare in agent traffic (97.8% prefix reuse) but sets time to first token for "
                    "a new session; 2% of a 128K prefill is under half a second",
         "acceptance": "3%: at batch 1 decode speed moves about in proportion to acceptance length, so the decode "
                       "bound applies",
+        "decode_c1": "3%: the decode bound, at the batch size most live traffic runs",
+        "step_c1": "reported only: explains a decode_c1 change as step speed or acceptance",
+        "scores": "window 1 (12-30): per-cell scores weighted to concurrency 1 rest on 9 sequences and moved 2-3% "
+                  "between identical servers; every-sequence and token-pooled scores moved 0.5-1.3%",
         "floor": "no margin is tighter than 0.5%, the boot-to-boot floor",
-        "alpha": "one-sided 90%: with ABBA and the registered noise an unchanged arm passes and a measured loss "
-                 "at the margin cannot; a tighter alpha leaves acceptance inconclusive without more blocks",
+        "alpha": "one-sided 90% per endpoint; a measured loss at the margin cannot pass. Per-endpoint power for an "
+                 "unchanged arm is in the README; the whole gate passes less often than any one endpoint",
     },
 }
 
@@ -102,15 +127,25 @@ def spec_digest(spec: dict) -> str:
 
 
 def check_spec(spec: dict) -> None:
+    if type(spec.get("schema")) is not int or spec["schema"] != SCHEMA:
+        raise ValueError(f"spec schema {spec.get('schema')!r} is not {SCHEMA}: write a new spec with 'speed_gate.py spec'")
     for name, endpoint in spec["endpoints"].items():
-        if endpoint["margin_pct"] < 0.5:
-            raise ValueError(f"{name}: a margin under 0.5% is tighter than the boot-to-boot floor")
-        if not endpoint.get("noise_pct", 0) > 0:
-            raise ValueError(f"{name}: the spec must register the block-to-block noise (noise_pct)")
+        if not positive(endpoint.get("margin_pct")) or not 0.5 <= endpoint["margin_pct"] < 100:
+            raise ValueError(f"{name}: a margin under 0.5% is tighter than the boot-to-boot floor (and under 100%)")
+        if not positive(endpoint.get("noise_pct")) or type(endpoint.get("noise_df")) is not int \
+                or endpoint["noise_df"] < 1:
+            raise ValueError(f"{name}: the spec must register the block-to-block noise (noise_pct, noise_df >= 1)")
+        if endpoint.get("score") not in SCORES:
+            raise ValueError(f"{name}: score must be one of {sorted(SCORES)}")
+        only = endpoint.get("concurrency")
+        if only is not None and (not isinstance(only, list) or not only or any(type(c) is not int for c in only)):
+            raise ValueError(f"{name}: concurrency must be a non-empty list of integers")
     if spec["min_blocks_per_arm"] < 2:
         raise ValueError("an ABBA gate needs at least two blocks per arm")
-    if spec["alpha"] not in T_QUANTILE or spec["noise_df"] < 1:
-        raise ValueError("alpha must be 0.10 or 0.05, and noise_df at least 1")
+    if spec["alpha"] not in T_QUANTILE:
+        raise ValueError("alpha must be 0.10 or 0.05")
+    if not positive(spec.get("session_noise_max_ratio")) or spec["session_noise_max_ratio"] <= 1:
+        raise ValueError("session_noise_max_ratio must be a finite number above 1")
     if not any(endpoint["gated"] for endpoint in spec["endpoints"].values()):
         raise ValueError("the spec gates no endpoint")
     if not spec["design"] or set(spec["design"]) != {"A", "B"} or spec["design"].count("A") != spec["design"].count("B"):
@@ -124,9 +159,10 @@ def check_spec(spec: dict) -> None:
 # Manifest fields that define the workload: every block of one verdict must carry the same values.
 SHA256 = re.compile(r"[0-9a-f]{64}")
 IDENTITY = {"window": re.compile(r"[A-Za-z0-9._-]+"), "server_start": re.compile(r"[0-9a-f-]{36}:[0-9]+")}
-WORKLOAD = ("schema", "engine", "seed", "model", "tokenizer_sha256", "temperature", "top_p", "reps", "decode_budget",
+WORKLOAD = ("schema", "engine", "seed", "model", "tokenizer_sha256", "temperature", "top_p", "reps", "c1_reps",
+            "decode_budget",
             "warmup", "tasks", "max_model_len", "lengths", "concurrency")
-METRIC = {"prefill": "prefill_tok_s", "decode": "decode_tok_s"}
+KINDS = ("prefill", "decode")
 
 
 def positive(value) -> bool:
@@ -142,9 +178,43 @@ def request_mean(requests, key, concurrency):
     return sum(values) / len(values)
 
 
+def count(value) -> bool:
+    """A finite number at or above zero; never a boolean."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
+
+
+def counters(record: dict) -> dict | None:
+    """The cell's speculative counter deltas, or None unless they are whole counts that agree with each other and
+    with the acceptance length the bench derived from them (the bench applies the same rules)."""
+    delta = record.get("speculative_delta")
+    if not isinstance(delta, dict):
+        return None
+    values = {k: delta.get(k) for k in ("accepted", "draft_tokens", "drafts", "rounds")}
+    if not all(count(v) and float(v).is_integer() for v in values.values()):
+        return None
+    if not (values["drafts"] > 0 and values["accepted"] <= values["draft_tokens"]
+            and values["drafts"] <= values["draft_tokens"] and values["drafts"] <= values["rounds"]):
+        return None
+    derived = record.get("acceptance_length")
+    if not positive(derived) or not math.isclose(derived, 1 + values["accepted"] / values["drafts"], rel_tol=1e-9):
+        return None
+    return values
+
+
+def decode_sample(record: dict, requests: list, concurrency: int) -> dict:
+    """What every decode score needs from one cell: the request rates, the counter deltas, the decode time."""
+    whole = type(concurrency) is int and concurrency > 0 and len(requests) == concurrency
+    rates = [r.get("decode_tok_s") for r in requests]
+    spans = [r.get("decode_span_s") for r in requests]
+    delta = (counters(record) if whole else None) or {}
+    return {"rates": rates if whole and all(positive(v) for v in rates) else None,
+            "span": sum(spans) if whole and all(positive(v) for v in spans) else None,
+            **{k: delta.get(k) for k in ("accepted", "drafts", "rounds")}}
+
+
 def read_block(path: Path) -> dict:
-    """One bench file -> its values per endpoint, cell and rep, plus everything the verdict checks first."""
-    block = {"values": defaultdict(lambda: defaultdict(dict)), "context": defaultdict(list), "failed": [],
+    """One bench file -> its samples per kind, cell and rep, plus everything the verdict checks first."""
+    block = {"rows": {kind: defaultdict(dict) for kind in KINDS}, "context": defaultdict(list), "failed": [],
              "inputs": {}, "manifest": {}, "digest": hashlib.sha256(path.read_bytes()).hexdigest()}
     for line in path.read_text().splitlines():
         record = json.loads(line)
@@ -152,7 +222,7 @@ def read_block(path: Path) -> dict:
             block["manifest"] = record["manifest"]
             continue
         kind = record.get("kind")
-        if kind not in METRIC:
+        if kind not in KINDS:
             continue
         conc, rep = record["concurrency"], record.get("rep")
         if kind == "prefill":
@@ -163,7 +233,7 @@ def read_block(path: Path) -> dict:
         if record.get("skipped"):
             block["failed"].append(f"{where}: skipped ({record['skipped']})")
             continue
-        if rep in block["values"][kind][cell]:
+        if rep in block["rows"][kind][cell]:
             block["failed"].append(f"{where}: recorded twice")
             continue
         foreign = record.get("foreign_requests")
@@ -177,9 +247,8 @@ def read_block(path: Path) -> dict:
             block["failed"].append(f"{where}: a request has no prompt sha256")
         block["inputs"][(cell, rep)] = sorted(map(str, hashes))
         block["context"][cell].append(record.get("context"))
-        block["values"][kind][cell][rep] = request_mean(requests, METRIC[kind], conc)
-        if kind == "decode":
-            block["values"]["acceptance"][cell][rep] = record.get("acceptance_length")
+        block["rows"][kind][cell][rep] = (request_mean(requests, "prefill_tok_s", conc) if kind == "prefill"
+                                          else decode_sample(record, requests, conc))
     return block
 
 
@@ -201,6 +270,43 @@ def block_score(spec: dict, cells: dict) -> float | None:
         total += w
         acc += w * math.log(sum(values) / len(values))
     return math.exp(acc / total) if total else None
+
+
+def sequences(samples: list) -> float | None:
+    if not samples or any(not s["rates"] for s in samples):
+        return None
+    return math.exp(statistics.fmean(math.log(v) for s in samples for v in s["rates"]))
+
+
+def pooled(samples: list) -> float | None:
+    if not samples or not all(count(s["accepted"]) and positive(s["drafts"]) for s in samples):
+        return None
+    return 1 + sum(s["accepted"] for s in samples) / sum(s["drafts"] for s in samples)
+
+
+def round_rate(samples: list) -> float | None:
+    if not samples or not all(positive(s["rounds"]) and positive(s["span"]) for s in samples):
+        return None
+    return sum(s["rounds"] for s in samples) / sum(s["span"] for s in samples)
+
+
+SCORES = {"cells": "prefill", "sequences": "decode", "pooled": "decode", "round_rate": "decode"}
+
+
+def endpoint_cells(spec: dict, name: str, block: dict) -> dict:
+    """The cells one endpoint scores: {cell: {rep: sample}}."""
+    endpoint = spec["endpoints"][name]
+    cells = block["rows"][SCORES[endpoint["score"]]]
+    only = endpoint.get("concurrency")
+    return {c: r for c, r in cells.items() if only is None or int(c.rsplit("|C", 1)[-1]) in only}
+
+
+def score(spec: dict, name: str, cells: dict) -> float | None:
+    kind = spec["endpoints"][name]["score"]
+    if kind == "cells":
+        return block_score(spec, cells)
+    samples = [sample for reps in cells.values() for sample in reps.values()]
+    return {"sequences": sequences, "pooled": pooled, "round_rate": round_rate}[kind](samples) if samples else None
 
 
 # --- the verdict --------------------------------------------------------------------------------------
@@ -225,10 +331,13 @@ def design_problem(spec: dict, blocks: list[tuple[str, str]], read: list[dict]) 
         return "the manifest does not state the full matrix (lengths, concurrency, tasks, samplers, reps)"
     expected = {("prefill", f"prefill|L{n}|C{c}", r) for n in m["lengths"] for c in m["concurrency"]
                 for r in range(m["reps"])}
-    expected |= {(kind, f"decode|{t}|{s}|C{c}", r) for kind in ("decode", "acceptance") for t in m["tasks"]
-                 for s in m["top_p"] for c in m["concurrency"] for r in range(m["reps"])}
+    c1_reps = m.get("c1_reps", m["reps"])  # receipts before 12-30 ran batch 1 like every concurrency
+    if type(c1_reps) is not int or c1_reps < m["reps"]:
+        return "the manifest's c1_reps is not a count of at least reps"
+    expected |= {("decode", f"decode|{t}|{s}|C{c}", r) for t in m["tasks"] for s in m["top_p"]
+                 for c in m["concurrency"] for r in range(c1_reps if c == 1 else m["reps"])}
     for b in read:
-        keys = {(kind, cell, rep) for kind, cells in b["values"].items() for cell, reps in cells.items()
+        keys = {(kind, cell, rep) for kind, cells in b["rows"].items() for cell, reps in cells.items()
                 for rep in reps}
         if keys != expected:
             gap = sorted(expected - keys)[:1] or sorted(keys - expected)[:1]
@@ -245,27 +354,34 @@ def pairs_of(blocks: list[tuple[str, str]]) -> list[tuple[int, int]]:
     return list(zip(a, b, strict=True))
 
 
-def endpoint_verdict(spec, name, cells, pair_index):
-    """cells: per block, {cell: {rep: value}} of this endpoint."""
+def endpoint_verdict(spec, name, cells, pair_index, scale=None):
+    """cells: per block, {cell: {rep: sample}} of this endpoint; scale: per block, a factor on its score (testing)."""
     endpoint = spec["endpoints"][name]
     margin = endpoint["margin_pct"] / 100
-    scores = [block_score(spec, block) for block in cells]
-    if not cells[0] or any(score is None for score in scores):
+    scores = [score(spec, name, block) for block in cells]
+    if not cells[0] or any(s is None for s in scores):
         return {"verdict": "INCONCLUSIVE", "why": "a block has a missing, partial or non-positive value"}
+    scores = [s * (scale[i] if scale else 1) for i, s in enumerate(scores)]
+    if not all(positive(s) for s in scores):
+        return {"verdict": "INCONCLUSIVE", "why": "a scaled score is not positive"}
     per_pair = [math.log(scores[ib] / scores[ia]) for ia, ib in pair_index]
     n = len(per_pair)
     point = sum(per_pair) / n
-    sigma = endpoint["noise_pct"] / 100
-    # The wider of the registered noise (its own degrees of freedom) and this session's spread (n - 1).
-    registered = t_quantile(spec["alpha"], spec["noise_df"]) * math.sqrt(2 * sigma ** 2 / n)
-    session = t_quantile(spec["alpha"], n - 1) * math.sqrt(statistics.variance(per_pair) / n) if n > 1 else 0.0
-    half = max(registered, session)
+    registered = 2 * (endpoint["noise_pct"] / 100) ** 2  # variance of one pair difference
+    session = statistics.variance(per_pair) if n > 1 else 0.0
+    df = endpoint["noise_df"] + n - 1
+    half = t_quantile(spec["alpha"], df) * math.sqrt((endpoint["noise_df"] * registered + (n - 1) * session) / df / n)
     lo, hi = point - half, point + half
     pct = lambda x: round(100 * (math.exp(x) - 1), 2)
+    ratio = math.sqrt(session / registered)
     result = {"effect_pct": pct(point), "lower_pct": pct(lo), "upper_pct": pct(hi), "margin_pct": endpoint["margin_pct"],
-              "half_width_pct": round(100 * half, 2), "noise_source": "session" if session > registered else "registered",
+              "half_width_pct": round(100 * half, 2), "session_noise_ratio": round(ratio, 2),
               "per_pair_pct": [pct(d) for d in per_pair], "cells": len(cells[0])}
-    if math.log(1 - margin) < lo:
+    if ratio > spec["session_noise_max_ratio"]:
+        result["verdict"] = "INCONCLUSIVE"
+        result["why"] = (f"the pairs disagree {ratio:.1f}x more than the registered noise allows "
+                         f"(limit {spec['session_noise_max_ratio']}): recalibrate before judging")
+    elif math.log(1 - margin) < lo:
         result["verdict"] = "PASS"
     elif hi < math.log(1 - margin):
         result["verdict"] = "REGRESSION"
@@ -275,28 +391,50 @@ def endpoint_verdict(spec, name, cells, pair_index):
     return result
 
 
+def effect_only(spec, name, cells, pair_index, scale):
+    """A stratum's effect and per-pair changes, with no bounds or verdict: its noise is not calibrated."""
+    scores = [score(spec, name, block) for block in cells]
+    if any(s is None for s in scores):
+        return {"verdict": "-", "why": "a block has a missing, partial or non-positive value"}
+    scores = [s * scale[i] for i, s in enumerate(scores)]
+    if not all(positive(s) for s in scores):
+        return {"verdict": "-", "why": "a scaled score is not positive"}
+    per_pair = [math.log(scores[ib] / scores[ia]) for ia, ib in pair_index]
+    pct = lambda x: round(100 * (math.exp(x) - 1), 2)
+    return {"verdict": "-", "effect_pct": pct(sum(per_pair) / len(per_pair)), "per_pair_pct": [pct(d) for d in per_pair]}
+
+
+def strata_of(spec: dict, name: str, manifest: dict) -> dict:
+    """Reported subsets of an endpoint's cells: {label: predicate on the cell key}."""
+    out = {}
+    for by in spec.get("strata", {}).get(name, []):
+        if by == "task":
+            out.update({f"{name}:{t}": (lambda c, t=t: f"|{t}|" in c) for t in manifest.get("tasks", [])})
+        elif by == "concurrency":
+            out.update({f"{name}:C{k}": (lambda c, k=k: c.endswith(f"|C{k}")) for k in manifest.get("concurrency", [])})
+    return out
+
+
 def verdict(spec: dict, blocks: list[tuple[str, str]], inject: dict | None = None) -> dict:
     check_spec(spec)
     read = [read_block(Path(path)) for _, path in blocks]
-    if inject:  # testing only: scale arm B's values
-        for (arm, _), block in zip(blocks, read, strict=True):
-            for name, change in inject.items():
-                for reps in block["values"][name].values() if arm == "B" else ():
-                    for rep, v in reps.items():
-                        reps[rep] = None if v is None else v * (1 + change)
     failed = [f"{arm} {Path(path).name}: {f}" for (arm, path), b in zip(blocks, read, strict=True) for f in b["failed"]]
     problem = "; ".join(filter(None, [design_problem(spec, blocks, read),
                                       f"{len(failed)} failed cell(s): {failed[0]}" if failed else None]))
+    pairs = [] if problem else pairs_of(blocks)
     endpoints, strata = {}, {}
     for name, endpoint in spec["endpoints"].items():
+        # testing only: scale arm B's score of this endpoint
+        scale = [1 + (inject or {}).get(name, 0) if arm == "B" else 1 for arm, _ in blocks]
         if problem:
             endpoints[name] = {"verdict": "INCONCLUSIVE", "why": problem}
         else:
-            endpoints[name] = endpoint_verdict(spec, name, [b["values"][name] for b in read], pairs_of(blocks))
-            for task in spec["strata"]:  # reported only, never part of the verdict
-                sub = [{c: r for c, r in b["values"][name].items() if f"|{task}|" in c} for b in read]
-                if name in ("decode", "acceptance") and sub[0]:
-                    strata[f"{name}:{task}"] = endpoint_verdict(spec, name, sub, pairs_of(blocks))
+            cells = [endpoint_cells(spec, name, b) for b in read]
+            endpoints[name] = endpoint_verdict(spec, name, cells, pairs, scale)
+            for label, keep in strata_of(spec, name, read[0]["manifest"]).items():  # reported, never gated
+                sub = [{c: r for c, r in block.items() if keep(c)} for block in cells]
+                if sub[0]:
+                    strata[label] = effect_only(spec, name, sub, pairs, scale)
         endpoints[name]["gated"] = endpoint["gated"]
     gated = [e["verdict"] for e in endpoints.values() if e["gated"]]
     overall = ("REVERT" if "REGRESSION" in gated else "ADOPT-OK" if all(v == "PASS" for v in gated) else "INCONCLUSIVE")
@@ -310,11 +448,20 @@ def markdown(result: dict) -> str:
     lines = [f"# Speed gate: {result['overall']}", "", f"Spec sha256 `{result['spec_sha256']}`; blocks "
              + ", ".join(result["blocks"]) + (f"; injected {result['injected']}" if result["injected"] else ""), "",
              "| Endpoint | Gated | Verdict | Effect | One-sided bounds | Margin | Per pair |", "|---|---|---|---|---|---|---|"]
+    notes = []
     for name, e in list(result["endpoints"].items()) + list(result["strata"].items()):
-        lines.append(f"| {name} | {'yes' if e.get('gated') else 'no'} | {e['verdict']} | {e.get('effect_pct', '')}% | "
-                     f"[{e.get('lower_pct', '')}%, {e.get('upper_pct', '')}%] | -{e.get('margin_pct', '')}% | "
-                     f"{e.get('per_pair_pct', '')} |" if "effect_pct" in e else
-                     f"| {name} | {'yes' if e.get('gated') else 'no'} | {e['verdict']} | | | | {e.get('why', '')} |")
+        gated = "yes" if e.get("gated") else "no"
+        if "effect_pct" not in e:
+            lines.append(f"| {name} | {gated} | {e['verdict']} | | | | {e.get('why', '')} |")
+            continue
+        bounds = f"[{e['lower_pct']}%, {e['upper_pct']}%]" if "lower_pct" in e else "not calibrated"
+        margin = f"-{e['margin_pct']}%" if "margin_pct" in e else ""
+        lines.append(f"| {name} | {gated} | {e['verdict']} | {e['effect_pct']}% | {bounds} | {margin} | "
+                     f"{e['per_pair_pct']} |")
+        if e.get("why") and "lower_pct" in e:
+            notes.append(f"- {name}: {e['why']} (session noise {e.get('session_noise_ratio')}x the registered)")
+    if notes:
+        lines += ["", "Notes:", *notes]
     if result["failed_cells"]:
         lines += ["", "Failed cells:", *[f"- {f}" for f in result["failed_cells"]]]
     return "\n".join(lines) + "\n"
@@ -348,6 +495,8 @@ def main(argv=None) -> int:
             parser.error(f"block {item!r}: use A1=FILE or B1=FILE")
         blocks.append((label[0], path))
     inject = {k: float(x) for k, _, x in (p.partition("=") for p in args.inject.split(",") if p)}
+    if not all(k in spec["endpoints"] and -1 < v < 1 for k, v in inject.items()):
+        parser.error("--inject takes endpoint=fraction with a spec endpoint and a fraction between -1 and 1")
     result = verdict(spec, blocks, inject)
     if args.json:
         args.json.write_text(json.dumps(result, indent=1) + "\n")

@@ -375,41 +375,76 @@ lost worker telemetry.
 
 ## Speed gate and tool-calling smoke (TODO P1-2, M-4)
 
-- **Bench.** `window.sh bench` runs the AGENTS.md matrix: cold prefill 8K to 128K and decode of three tasks
-  (prose, code, structured JSON) at concurrency 1, 2, 4 and 8, three reps, a 512-token decode budget and
-  DeepSeek's sampler (temperature 1.0, top_p 1.0). `--sampler glm` uses the older receipts' top_p 0.95
-  instead, and `--sampler both` runs each decode cell with both. Those two options and `--warmup basic|full`
-  are the only ones `window.sh bench` passes on; the target, matrix, output and window label are the kit's.
-  A full warm-up runs every prefill shape and speculative batch size once first. Each receipt names its window
-  and the start of the server it measured (boot id and process start), so two receipts of one server can never
-  count as two restarts. Each cell records
-  the head's and the worker's GPU clocks, temperature, power, throttle reasons and MemAvailable; the requests
+- **Bench.** `window.sh bench` runs the AGENTS.md matrix: cold prefill 8K to 128K and decode of six kinds
+  of text (prose, code, structured JSON, math, explanation and a code edit) at concurrency 1, 2, 4 and 8,
+  three reps (eight at concurrency 1, so batch 1 has 48 sequences), a 512-token decode budget and DeepSeek's sampler (temperature 1.0, top_p 1.0). `--sampler glm`
+  uses the older receipts' top_p 0.95 instead, and `--sampler both` runs each decode cell with both. Those two
+  options and `--warmup basic|full` are the only ones `window.sh bench` passes on; the target, matrix, output
+  and window label are the kit's. A full warm-up runs every prefill shape and speculative batch size once
+  first. Each receipt names its window and the start of the server it measured (boot id and process start),
+  so two receipts of one server can never count as two restarts. Each cell records the head's and the
+  worker's GPU clocks, temperature, power (GPU rail only: nvidia-smi does not see the CPU, memory, network
+  card or power supply, so energy claims need a wall meter), throttle reasons and MemAvailable; the requests
   that nobody in the bench sent (`flare_http_requests_total` moved by more than the cell's own requests); the
-  run-local acceptance length and draft acceptance rate; and the GPU time per speculative round.
+  run-local speculative counter deltas, acceptance length and draft acceptance rate; and the GPU time per
+  speculative round.
+- **Why these scores.** In window 1 (12-30) the same server never produced the same text twice, even with a
+  fixed seed (most likely batching and the two-node reduction order changing the rounding), and acceptance follows the text:
+  code answers ranged from 2.9 to 5.3. Scores averaged per cell and weighted to concurrency 1 rested on nine
+  sequences and moved 2-3% between identical servers, more than a 3% margin can absorb. Scores that count every
+  sequence, or pool every token, moved 0.5-1.3%.
 - **Gate.** `tools/speed_gate.py` decides from receipts copied to the Mac. Before the first restart write and
   hash the spec (`speed_gate.py spec --out WINDOW/gate-spec.json`, record its sha256), then run the arms
   as A B B A, one restart per block, and `speed_gate.py verdict --spec ... --expect-sha256 SHA A1=... B1=...
-  B2=... A2=...`. For each of prefill, decode and acceptance the effect is the mean over the pairs (A1, B1),
-  (A2, B2) of log(B / A) of a weighted geometric mean over cells (concurrency 1 weighs most, like the live
-  traffic). **Noise** is registered in the spec: the block-to-block standard deviation of a score between
-  restarts of the same recipe (prefill 1.1%, decode 1.4%, acceptance 1.9% over six receipts of 12-26 and
-  12-27). The half-width of the one-sided 90% bounds is the larger of two: the registered noise scaled by
-  its Student t (5 degrees of freedom), and the spread the pairs show scaled by theirs (pairs minus one), so two
-  pairs that happen to agree cannot narrow it. **PASS** when the lower bound is above minus the margin
-  (prefill 2%, decode 3%, acceptance 3%), **REGRESSION** when the upper bound is below it, else
-  **INCONCLUSIVE**, which blocks adoption. A measured effect at the margin can never pass. alpha 0.10 is an
-  upper bound on passing a true loss at the margin: with two pairs and the registered noise it is about 3%
-  (simulated). `--inject decode=-0.03` shows the first property only when the arms measured the same. The
-  block order is part of the spec and must match exactly: an INCONCLUSIVE arm is not adopted, and more blocks
-  mean a new window with a new spec (register `ABBAABBA` up front for eight). The verdict refuses receipts that
-  do not match the design: a cell, rep or request missing, a request without a prompt sha256, a request from
-  outside the bench or a cell where that was not checked, a changed workload or prompt, a reordered,
-  repeated or extended block order, two receipts of one window or one server start, or a spec whose sha256
-  differs from the one recorded. With the registered noise and one A B B A, an arm whose pairs agree passes
-  when its measured effect is above about -0.4% (prefill), -0.9% (decode) and -0.2% (acceptance), so a quiet
-  arm is often INCONCLUSIVE on acceptance: register A B B A A B B A (four pairs; about -1.0% for acceptance) or
-  calibrate the noise at the 512-token budget first. Each A/A calibration
-  replaces the registered noise before the next spec is frozen.
+  B2=... A2=...`. Four gated endpoints, each the mean over the pairs (A1, B1), (A2, B2) of log(B / A) of one
+  block score:
+  - **prefill**: weighted geometric mean over cells of prefill tok/s (concurrency 1 weighs most); margin 2%.
+  - **decode**: geometric mean of every decode request's tok/s, each sequence once; margin 3%.
+  - **decode_c1**: the same over the 48 concurrency-1 requests only; margin 3%. Live traffic is 95% batch 1,
+    and in the all-sequence score batch 1 is a small share, so an 11% batch-1 loss could pass it alone.
+  - **acceptance**: 1 + accepted / drafts summed over every decode cell (each draft-bearing request round once,
+    AIPerf's token-weighted acceptance); margin 3%.
+
+  **step_c1** (concurrency-1 verification rounds per client-visible decode second) is reported beside them, not
+  gated: it tells a step-speed change from an acceptance change, but adaptive draft depth follows the text, so
+  it is not a pure compute measure. Per-task and per-concurrency decode and acceptance are reported as effects
+  only, with no bounds or verdict, because their noise is not calibrated.
+
+  **Noise** is registered in the spec with its degrees of freedom: the block-to-block standard deviation of a
+  score between restarts of the same recipe. prefill 1.1% (3 df; window 1 measured 0.48%); decode 0.6%,
+  acceptance 1.3% and step 1.2% (7 df, pooled over five receipts of 12-26/27 and the four blocks of window 1);
+  decode_c1 1.4%, a projection from 6-9 batch-1 sequences per block to 48. None of these is a calibration of the
+  six-task bench yet: the first window run with it calibrates it, and each later A/A calibration replaces the
+  registered noise and its degrees of freedom (four blocks give 3) before the next spec is frozen. The pair variance pools the registered value with this
+  session's spread, and the one-sided 90% bounds use Student t with both sets of degrees of freedom. This is
+  exact only when the session's noise equals the registered noise. **PASS** when the lower bound is above minus
+  the margin, **REGRESSION** when the upper bound is below it, else **INCONCLUSIVE**, which blocks adoption. A
+  measured effect at the margin can never pass. A session whose pairs disagree more than 3.5 times the
+  registered spread is INCONCLUSIVE with a note to recalibrate (a fixed threshold: an unchanged arm crosses it
+  about 1% of the time at 7 df and 4% at 3 df, two pairs).
+
+  Simulated with two pairs (Gaussian block noise, the exact rule):
+
+  | Endpoint | Unchanged arm passes, registered noise | at window 1's noise | True loss at the margin passes: noise as registered / 1.5x / 2x |
+  |---|---|---|---|
+  | prefill | 63% | 86% (0.48%) | 7% / 14% / 18% |
+  | decode | 100% | 100% (0.52%) | 8% / 16% / 21% |
+  | decode_c1 | 78% | not measured | 8% / 16% / 21% |
+  | acceptance | 83% | 84% (1.24%) | 8% / 16% / 21% |
+
+  All four together pass an unchanged arm about 40% of the time at the registered noise if their errors were
+  independent (they share requests, so the real figure is open until calibrated), so a quiet
+  arm is often INCONCLUSIVE until the six-task calibration (twice the decode sequences) registers its real
+  noise. A session noisier than registered lets a true loss through more often, as the last column shows; that
+  is why the noise is recalibrated on the frozen workload. `--inject decode=-0.03` scales arm B's score (a
+  fraction between -1 and 1) to show that a measured loss at the margin fails. The block order is part of the
+  spec and must match exactly: an INCONCLUSIVE arm is not adopted, and more blocks mean a new window with a new
+  spec (register `ABBAABBA` up front for eight). The verdict refuses receipts that do not match the design: a
+  cell, rep or request missing, a request without a prompt sha256, a request from outside the bench or a cell
+  where that was not checked, speculative counters that are not whole counts or disagree with each other or
+  with the recorded acceptance, a changed workload or prompt, a reordered, repeated, incomplete or extended
+  block order, two receipts of one window or one server start, an old or malformed spec, or a spec whose sha256
+  differs from the one recorded.
 - **Tool-calling smoke.** `window.sh smoke --dsml-trials 20` adds, thinking off at temperature 1.0: a tool
   round trip through a tool result, a named `tool_choice` among two tools, `tool_choice: "required"` on a
   prompt that needs no tool, and a `json_schema` response that must validate, each required 20 of 20; parallel
