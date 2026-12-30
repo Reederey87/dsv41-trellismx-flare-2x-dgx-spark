@@ -422,9 +422,9 @@ def test_block_scores_and_bounds_are_the_registered_arithmetic():
 
 def test_acceptance_is_token_weighted_and_step_rate_is_rounds_per_decode_second():
     a = {"rates": [10.0], "span": 10.0, "accepted": 300.0, "drafts": 100.0, "rounds": 100.0}  # 10 rounds/s
-    b = {"rates": [40.0, 40.0], "span": 10.0, "accepted": 100.0, "drafts": 300.0, "rounds": 300.0}  # 30 rounds/s
+    b = {"rates": [40.0, 40.0], "span": 20.0, "accepted": 100.0, "drafts": 300.0, "rounds": 300.0}  # 15 rounds/s
     assert gate.pooled([a, b]) == pytest.approx(1 + 400 / 400)  # not the mean of 4.0 and 1.33
-    assert gate.round_rate([a, b]) == pytest.approx(400 / 20)  # not the mean of 10 and 30
+    assert gate.round_rate([a, b]) == pytest.approx(400 / 30)  # not the mean of 10 and 15 (12.5)
     assert gate.sequences([a, b]) == pytest.approx(math.exp((math.log(10) + 2 * math.log(40)) / 3))
     for broken in ({"accepted": True}, {"drafts": 0}, {"accepted": -1.0}, {"accepted": None}):
         assert gate.pooled([a, dict(b, **broken)]) is None, broken

@@ -87,8 +87,8 @@ DEFAULT_SPEC = {
     "strata": {"decode": ["task", "concurrency"], "acceptance": ["task", "concurrency"]},
     "rationale": {
         "decode": "3%: the largest per-request decode loss an agent user would not notice in a session; an observed "
-                  "effect at the margin cannot pass, and a true loss at the margin passes with probability alpha "
-                  "only when the session's noise equals the registered noise (more often when it is larger)",
+                  "effect at the margin cannot pass, and a true loss at the margin passes with probability nominally "
+                  "controlled at alpha under the common-variance model (more often when the session is noisier)",
         "prefill": "2%: cold prefill is rare in agent traffic (97.8% prefix reuse) but sets time to first token for "
                    "a new session; 2% of a 128K prefill is under half a second",
         "acceptance": "3%: at batch 1 decode speed moves about in proportion to acceptance length, so the decode "
