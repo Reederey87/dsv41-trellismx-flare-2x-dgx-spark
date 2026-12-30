@@ -157,10 +157,12 @@ def test_experiment_status_counts_attention_once_after_an_ack(tmp_path):
     assert "attention: 0 unacknowledged line(s)" in r.stdout
 
 
-def test_a_restarted_supervisor_restarts_the_refund_clock(tmp_path):
-    r = bash(tmp_path, WD + 'mkwin kept; window_boot() { echo this; }\ncmd_watchdog')
-    assert "supervisor of lil-20261230T000000Z was down; restarted it" in r.stdout
-    assert (tmp_path / "windows" / "lil-20261230T000000Z" / "unhealthy").exists()
+@pytest.mark.parametrize(("kept", "marked"), [(True, True), (False, False)])
+def test_a_supervisor_starting_on_a_kept_window_restarts_the_refund_clock(tmp_path, kept, marked):
+    # However it was restarted (the watchdog, or systemd's Restart=on-failure), it has no health history.
+    r = bash(tmp_path, SUP + ('' if kept else 'rm "$S/kept"; ') + "ROUNDS=1 cmd_supervise lil-20261230T000000Z")
+    assert r.returncode == 0, r.stderr
+    assert (tmp_path / "windows" / "lil-20261230T000000Z" / "unhealthy").exists() is marked
 
 
 def test_experiment_status_prints_the_start_budget_and_attention(tmp_path):
@@ -398,17 +400,21 @@ def test_prune_removes_old_logs_keeps_receipts_and_the_open_window(tmp_path):
 def test_prune_rewrites_a_corrupt_summary_and_skips_names_that_are_not_windows(tmp_path):
     windows = tmp_path / "windows"
     d = windows / "lil-20261201T000000Z"
-    odd = windows / "lil-x\nlil-20261201T000000Z"
+    odd = windows / "lil-20261229T000000Z\nx"  # old, and its first line names a young, valid window
     for folder in (d, odd):
         folder.mkdir(parents=True)
         (folder / "memory-0.jsonl").write_text(json.dumps({"seq": 0, "avail_gib": 9.0, "breach": None}) + "\n")
         (folder / "memory-summary.json").write_text("{trunc")  # cut short by a full disk
         age(folder, 20 * 86400)
+    young = windows / "lil-20261229T000000Z"
+    young.mkdir()
+    (young / "rank-0.log").write_text("live\n")
     (windows / ".memwatch_report.py").write_text((WINDOW / "memwatch_report.py").read_text())
     r = bash(tmp_path, "PRUNE_DAYS=7 prune_node", DSV41_PY=sys.executable)
     assert r.returncode == 0, r.stderr
     assert json.loads((d / "memory-summary.json").read_text())[0]["lowest_gib"] == 9.0
     assert (odd / "memory-0.jsonl").exists() and not (odd / "pruned").exists()
+    assert (young / "rank-0.log").exists() and not (young / "pruned").exists()
 
 
 def test_prune_keeps_the_telemetry_when_its_summary_fails(tmp_path):

@@ -708,6 +708,9 @@ cmd_supervise() {  # LABEL; once keeping starts, stops the candidate when it is 
     LABEL=$label; STATE="$R/windows/$label"
     export DSV41_IN_SUPERVISE=1  # restore then leaves this unit to exit by itself
     log "health supervisor up for $label (acts once the window is being kept)"
+    # A supervisor that starts on a kept window (watchdog or systemd restart) has no health history: the
+    # refund clock starts again.
+    if [[ -e $STATE/kept ]]; then touch "$STATE/unhealthy" 2>/dev/null || true; fi
     while :; do
         # Only a confirmed close (label gone or replaced) ends supervision; a failed read is retried.
         [[ -e $LABEL_FILE ]] || break
@@ -1061,9 +1064,7 @@ cmd_watchdog() {  # timer-driven and short; it never stops serving itself (only 
                 wd_note "kept and supervised: $LABEL; client gate $(unit_state here dsv41-ingress.socket)$problems"
                 return 0
             fi
-            # The supervisor's own thresholds decide health; the watchdog never judges a kept window. While
-            # it was down nobody checked health, so the refund clock starts again.
-            touch "$STATE/unhealthy" 2>/dev/null || true
+            # The supervisor's own thresholds decide health; the watchdog never judges a kept window.
             if systemd-run --user --collect --unit dsv41-lil-supervise -p Restart=on-failure -p RestartSec=10 \
                 /bin/bash "$SELF" supervise "$LABEL"; then
                 wd_note "supervisor of $LABEL was down; restarted it"
@@ -1180,8 +1181,11 @@ prune_node() {  # runs on each node: closed windows older than PRUNE_DAYS lose t
     # PRUNE_CUR is the open window the head names (the worker has no windows/current), never pruned.
     set -euo pipefail
     local d n=0 rc=0 py=${DSV41_PY:-/usr/bin/python3} list
-    list=$(find "$R/windows" -mindepth 1 -maxdepth 1 -type d -name 'lil-*' -mtime "+$PRUNE_DAYS" -print)
-    while IFS= read -r d; do
+    list=$(mktemp)
+    # shellcheck disable=SC2064  # the path is fixed now
+    trap "rm -f '$list'" RETURN
+    find "$R/windows" -mindepth 1 -maxdepth 1 -type d -name 'lil-*' -mtime "+$PRUNE_DAYS" -print0 > "$list"
+    while IFS= read -r -d '' d; do
         # Only a whole window folder of this tree: a name with a newline cannot split into other paths.
         [[ ${d%/*} == "$R/windows" && ${d##*/} =~ ^lil-[0-9]{8}T[0-9]{6}Z$ ]] || continue
         [[ ${d##*/} != "${PRUNE_CUR:-}" && ! -e $d/pruned ]] || continue
@@ -1199,7 +1203,7 @@ prune_node() {  # runs on each node: closed windows older than PRUNE_DAYS lose t
             "$d"/memwatch-*.log.1 "$d"/memwatch.py "$d"/download-*.log
         touch "$d/pruned"
         n=$((n + 1))
-    done <<<"$list"
+    done < "$list"
     printf '%s: %s window(s) pruned\n' "$(hostname)" "$n"
     return "$rc"
 }
