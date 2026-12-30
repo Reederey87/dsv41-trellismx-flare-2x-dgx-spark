@@ -520,7 +520,7 @@ cmd_identity() {
 cmd_smoke() {
     need_window
     rm -f "$STATE/smoke-ok"
-    /usr/bin/python3 "$KIT/smoke.py" --base "http://127.0.0.1:$API_PORT" --model "$SERVED_NAME" --out "$STATE/smoke.json"
+    /usr/bin/python3 "$KIT/smoke.py" --base "http://127.0.0.1:$API_PORT" --model "$SERVED_NAME" --out "$STATE/smoke.json" "$@"
     touch "$STATE/smoke-ok"
 }
 
@@ -540,7 +540,7 @@ cmd_bench() {  # receipts carry no client traffic: the gate stays closed from st
     out="$STATE/bench-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
     /usr/bin/python3 "$KIT/bench.py" --base "http://127.0.0.1:$API_PORT" --tokenizer "$R/tokenizer.json" \
         --model "$SERVED_NAME" --slot-cap "$MAX_CONCURRENCY" --reps "$BENCH_REPS" \
-        --decode-tokens "$BENCH_DECODE_TOKENS" --seed "$BENCH_SEED" --out "$out" "$@" || rc=$?
+        --decode-tokens "$BENCH_DECODE_TOKENS" --seed "$BENCH_SEED" --worker "$WORKER" --out "$out" "$@" || rc=$?
     (( rc == 0 )) || die "bench failed (rc $rc)"
     ! gate_listening || die "the client gate is open after the bench; $out may hold client requests"
     bind_window "$label" || die "window $label closed during the bench; $out is not a receipt of a stable window"
@@ -1754,7 +1754,7 @@ case "${1:-}" in
     start) cmd_start ;;
     wait-ready) cmd_wait_ready ;;
     identity) cmd_identity ;;
-    smoke) cmd_smoke ;;
+    smoke) shift; cmd_smoke "$@" ;;
     bench) shift; cmd_bench "$@" ;;
     stop) cmd_stop ;;
     restore) cmd_restore manual ;;

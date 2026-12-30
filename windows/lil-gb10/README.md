@@ -373,6 +373,38 @@ lost worker telemetry.
   changed. A binary window snapshots the store before it starts and checks it after every leg and after
   the recovery.
 
+## Speed gate and tool-calling smoke (TODO P1-2, M-4)
+
+- **Bench.** `window.sh bench` runs the AGENTS.md matrix: cold prefill 8K to 128K and decode of three tasks
+  (prose, code, structured JSON) at concurrency 1, 2, 4 and 8, three reps, a 512-token decode budget and
+  DeepSeek's sampler (temperature 1.0, top_p 1.0; `--sampler glm` or `both` adds the 0.95 of the older
+  receipts). A full warm-up runs every prefill shape and speculative batch size once first. Each cell records
+  the head's and the worker's GPU clocks, temperature, power, throttle reasons and MemAvailable; the requests
+  that nobody in the bench sent (`flare_http_requests_total` moved by more than the cell's own requests); the
+  run-local acceptance length and draft acceptance rate; and the GPU time per speculative round.
+- **Gate.** `tools/speed_gate.py` decides from receipts copied to the Mac. Before the first restart write and
+  hash the spec (`speed_gate.py spec --out WINDOW/gate-spec.json`, record its sha256), then run the arms
+  as A B B A, one restart per block, and `speed_gate.py verdict --spec ... --expect-sha256 SHA A1=... B1=...
+  B2=... A2=...`. For each of prefill, decode and acceptance the effect is the mean over the pairs (A1, B1),
+  (A2, B2) of log(B / A) of a weighted geometric mean over cells (concurrency 1 weighs most, like the live
+  traffic). **Noise** is registered in the spec: the block-to-block standard deviation of a score between
+  restarts of the same recipe (prefill 1.1%, decode 1.4%, acceptance 1.9% over six receipts of 12-26 and
+  12-27). The standard error is the larger of that and the spread the pairs show, so two pairs that happen
+  to agree cannot narrow it. With one-sided 90% bounds (Student t, with the degrees of freedom of the noise
+  used): **PASS** when the lower bound is above minus the
+  margin (prefill 2%, decode 3%, acceptance 3%), **REGRESSION** when the upper bound is below it, else
+  **INCONCLUSIVE**, which blocks adoption (add an A B B A). A cell with a foreign request, a missing metric or
+  too few blocks is INCONCLUSIVE too. `--inject decode=-0.03` checks that a loss at the margin cannot pass.
+  With the registered noise and one A B B A, an arm passes when its measured effect is above about -0.4%
+  (prefill), -0.9% (decode) and -0.2% (acceptance), so a quiet arm is often INCONCLUSIVE on acceptance: run
+  A B B A A B B A (four pairs; about -1.0% for acceptance) or calibrate the noise at the 512-token budget. Each
+  A/A calibration replaces the registered noise before the next spec is frozen.
+- **Tool-calling smoke.** `window.sh smoke --dsml-trials 20` adds, thinking off at temperature 1.0: a tool
+  round trip through a tool result, a named `tool_choice` among two tools, `tool_choice: "required"` on a
+  prompt that needs no tool, and a `json_schema` response that must validate, each required 20 of 20; parallel
+  calls and one thinking-on trial of each are informational. Flare v0.7.11 treats a named or required choice
+  as auto (#1137, fixed in v0.8.0 by #1164), so those two may fail on a v0.7.11 arm.
+
 ## Pre-registered gate (written before the first window)
 
 - **Independent variable:** what serves on the cluster during the window. It is the LIL 2.65 bpw

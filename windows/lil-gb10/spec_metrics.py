@@ -93,3 +93,17 @@ def counter_delta(before, after, engine):
             raise ValueError("draft-bearing rounds exceed total request rounds")
         values["zero_draft_rounds"] = values["rounds"] - values["drafts"]
     return values
+
+
+def metric_sum(text, name):
+    """Sum of every sample of one metric over all its labels, or None when the server does not export it."""
+    total = None
+    for line in text.splitlines():
+        match = SAMPLE.fullmatch(line.strip())
+        if match is None or match[1] != name:
+            continue
+        value = float(match[2])
+        if not math.isfinite(value) or value < 0:
+            raise ValueError(f"invalid counter {name}: {value}")
+        total = (total or 0.0) + value
+    return total
