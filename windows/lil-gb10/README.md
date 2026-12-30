@@ -18,7 +18,7 @@ start it.
 | Item | Value |
 |---|---|
 | Runtime tree (both nodes) | `/home/nvidia/dsv41-flare` (owner `nvidia`) |
-| Engine | official `flare-linux-arm64.tgz` from tag v0.7.11 (commit `bf94837e`); archive and extracted executable sha256 pinned in `window.conf` |
+| Engine | official `flare-linux-arm64.tgz` from tag v0.8.0 (commit `73a95ac8`; v0.7.11, commit `bf94837e`, before Wave D); archive and extracted executable sha256 pinned in `window.conf` |
 | Core | downloaded per rank with `flare download --rank N --tensor-parallel 2` at the pinned revision; each rank serves the cache entry its own download printed, with `--prestaged --tensor-parallel 2 --deployment gb10-tp2-cluster` (Flare's mode for independently acquired rank-local cores) |
 | Trust | publisher profile pinned by sha256; signing key pinned by fingerprint; private `trust.toml` and `config.toml` under the runtime tree (`~/.config/flare` is never read or written) |
 | Serving | rank 0 on the head, rank 1 on the worker, each given its own core path, loopback port 8002, rendezvous on the fabric at port 29810, `--memory-limit -10G` (window 2; the model card's `-12G` in window 1) `--kv-cache-limit memory --embedding-table-storage disk --embedding-table-cache-size 1GiB` (model card settings), plus `--max-concurrency 8` (this kit's tested value; the publisher's benchmark server had 16) |

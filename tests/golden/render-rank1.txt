@@ -1,4 +1,4 @@
-/home/nvidia/dsv41-flare/bin/flare-0.7.11/flare
+/home/nvidia/dsv41-flare/bin/flare-0.8.0/flare
 run
 /home/nvidia/dsv41-flare/cores/entry-1/model.safetensors
 --rank
