@@ -1,8 +1,8 @@
-# LIL 2.65 bpw control window (2x DGX Spark, Flare v0.7.11)
+# LIL 2.65 bpw control window (2x DGX Spark, Flare)
 
 This window brings up the published `local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE`
 GB10 core (gb10 branch, commit `72eace01`, deployment `gb10-tp2-cluster`). It runs on the prebuilt
-Flare v0.7.11 release binary across both Sparks. On 2026-12-26 the owner made it the cluster's
+Flare release binary pinned in `window.conf` (v0.8.0 since TODO P2-0; v0.7.11 before) across both Sparks. On 2026-12-26 the owner made it the cluster's
 production recipe: it keeps serving, and the production watchdog (below) starts it at boot
 and after a failure.
 
@@ -18,7 +18,7 @@ start it.
 | Item | Value |
 |---|---|
 | Runtime tree (both nodes) | `/home/nvidia/dsv41-flare` (owner `nvidia`) |
-| Engine | official `flare-linux-arm64.tgz` from tag v0.7.11 (commit `bf94837e`); archive and extracted executable sha256 pinned in `window.conf` |
+| Engine | official `flare-linux-arm64.tgz` from tag v0.8.0 (commit `73a95ac8`; v0.7.11, commit `bf94837e`, before TODO P2-0); archive and extracted executable sha256 pinned in `window.conf` |
 | Core | downloaded per rank with `flare download --rank N --tensor-parallel 2` at the pinned revision; each rank serves the cache entry its own download printed, with `--prestaged --tensor-parallel 2 --deployment gb10-tp2-cluster` (Flare's mode for independently acquired rank-local cores) |
 | Trust | publisher profile pinned by sha256; signing key pinned by fingerprint; private `trust.toml` and `config.toml` under the runtime tree (`~/.config/flare` is never read or written) |
 | Serving | rank 0 on the head, rank 1 on the worker, each given its own core path, loopback port 8002, rendezvous on the fabric at port 29810, `--memory-limit -10G` (window 2; the model card's `-12G` in window 1) `--kv-cache-limit memory --embedding-table-storage disk --embedding-table-cache-size 1GiB` (model card settings), plus `--max-concurrency 8` (this kit's tested value; the publisher's benchmark server had 16) |
@@ -304,7 +304,7 @@ rank's own core on its node.
 
 1. It checks that both files come from one signed TP2 core (same envelope digest, model, selected
    deployment and cluster, as Flare's rank-zero check requires). Then it validates each catalog
-   against the per-graph rules of Flare v0.7.11 that the JSON carries. In Flare, an invalid graph
+   against the per-graph rules of Flare v0.7.11 and v0.8.0 that the JSON carries. In Flare, an invalid graph
    fails the whole load.
 2. It replays graph selection for each MTP draft limit (7, 5, 3) at concurrency 8 and 16. It prints
    pass or fail, the deepest retained packed graph per batch, and the core facts later arms depend on.
@@ -414,8 +414,12 @@ lost worker telemetry.
   score between restarts of the same recipe. prefill 1.1% (3 df; window 1 measured 0.48%); decode 0.6%,
   acceptance 1.3% and step 1.2% (7 df, pooled over five receipts of 12-26/27 and the four blocks of window 1);
   decode_c1 1.4%, a projection from 6-9 batch-1 sequences per block to 48. None of these is a calibration of the
-  six-task bench yet: the first window run with it calibrates it, and each later A/A calibration replaces the
-  registered noise and its degrees of freedom (four blocks give 3) before the next spec is frozen. The pair variance pools the registered value with this
+  six-task bench yet: the first window run with it calibrates it. A calibration changes the registered noise only
+  by a rule written before its blocks run. Window 1b's rule kept, per endpoint, the larger of the six-task value
+  (four blocks, 3 degrees of freedom) and the current one, each with its own degrees of freedom; every six-task
+  value came out smaller, so the values above stand. Because the interval also pools this session's spread, the
+  carried-over values can give a narrower or a wider interval than the six-task values would, depending on that
+  spread. The pair variance pools the registered value with this
   session's spread, and the one-sided 90% bounds use Student t with both sets of degrees of freedom. This is
   exact only when the session's noise equals the registered noise. **PASS** when the lower bound is above minus
   the margin, **REGRESSION** when the upper bound is below it, else **INCONCLUSIVE**, which blocks adoption. A
@@ -453,6 +457,13 @@ lost worker telemetry.
   v0.7.11 renders a named choice like auto and answers a wrong or missing call with HTTP 500, and constrains
   `required` only with thinking off (#1137, fixed in v0.8.0 by #1164), so the named check may fail on a
   v0.7.11 arm.
+- **Cold long-context ladder.** `ladder.py` sends one new prompt per length (default 128K, 256K, 384K and
+  512K tokens) at batch 1 with a fresh nonce, so no cache can answer it, and records the time to first token.
+  Every rung must report exactly its length and zero cached tokens; the ladder stops at the first failure.
+  This is the path where a cold long prefill once tripped the 120 s graph deadline (Flare #1387, fixed in
+  v0.8.0 by #1408), so run it on a v0.8.0 arm inside a window, with the client gate closed:
+  `/usr/bin/python3 KIT/ladder.py --base http://127.0.0.1:8002 --tokenizer KIT/tokenizer.json --model NAME
+  --out WINDOW/ladder.jsonl`.
 
 ## Pre-registered gate (written before the first window)
 
@@ -547,12 +558,14 @@ publisher's), this recipe comes within 3% of the card's code, eight-request and 
 
 ## Known risks
 
-- **Flare #1387:** when Engram tables are read from disk, a slow prefill can trip a hard-coded 120 s
-  graph deadline, and the server exits. The fix (#1408) is not in v0.7.11. The reporter used NFS;
-  here the tables are on local NVMe. After `keep`, an exit fails G4 and the health supervisor closes the
-  window. Flare v0.8.0 contains the fix (TODO P2-0).
-- **Flare #1137:** a forced `tool_choice` combined with thinking. Flare serves DeepSeek V4.1 with
-  thinking on by default, so the required smoke checks send `reasoning_effort: none`.
+- **Flare #1387:** when Engram tables are read from disk, a slow prefill could trip a hard-coded 120 s graph
+  deadline, and the server exited. v0.8.0 (#1408, commit `b5b7df79`) renews that deadline while disk reads
+  progress, up to a 600 s ceiling; a stall with no progress still ends at 120 s, and the tensor-parallel
+  timeout stays 120 s. The v0.7.11 rollback arm keeps the old behaviour. The reporter used NFS; here the
+  tables are on local NVMe. After `keep`, an exit fails G4 and the health supervisor closes the window.
+- **Flare #1137:** a forced `tool_choice` combined with thinking (fixed in v0.8.0 by #1164; still present on
+  the v0.7.11 rollback arm). Flare serves DeepSeek V4.1 with thinking on by default, so the required smoke
+  checks send `reasoning_effort: none`.
 - **Unauthenticated rendezvous:** the two ranks meet on the private point-to-point fabric without a
   rendezvous token (TODO P1-10).
 - **Rehearsals:** Wave A injected the recovery faults C1-C5 on the cluster (receipts

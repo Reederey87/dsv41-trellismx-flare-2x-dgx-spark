@@ -12,6 +12,7 @@ import random
 import statistics
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -549,7 +550,12 @@ class FakeFlare:
                     reply = {"choices": [{"message": fake.chat(body), "finish_reason": finish}], "usage": {}}
                     return self.send(json.dumps(reply).encode())
                 prompt = len(body["prompt"]) if "prompt" in body else 20
-                usage = {"prompt_tokens": prompt, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": 0}}
+                if fake.fault == "short" and prompt > 16:  # a later rung loses a token
+                    prompt -= 1
+                if fake.fault == "stall":
+                    time.sleep(2)
+                cached = 1 if fake.fault == "cached" else 0
+                usage = {"prompt_tokens": prompt, "completion_tokens": 3, "prompt_tokens_details": {"cached_tokens": cached}}
                 key = "text" if "prompt" in body else "delta"
                 chunks = [{"choices": [{key: "a" if key == "text" else {"content": "1, 2, 3, "}}]},
                           {"choices": [{key: "b" if key == "text" else {"content": "4, 5"}, "finish_reason": "length"}]},
@@ -761,3 +767,41 @@ def test_server_start_reads_only_the_named_process():
     assert bench.server_start(None) is None and bench.server_start(0) is None
     import os
     assert bench.server_start(os.getpid()) is None  # a python process, not flare
+
+
+def run_ladder(tmp_path, base, *extra, out=None):
+    sys.path.insert(0, str(WINDOW))
+    try:
+        ladder = load(WINDOW / "ladder.py")
+        out = out or tmp_path / "ladder.jsonl"
+        code = ladder.main(["--base", base, "--tokenizer", str(tokenizer(tmp_path)), "--model", "m", "--out", str(out),
+                            "--nonce", "n", *extra])
+    finally:
+        sys.path.remove(str(WINDOW))
+    return code, [json.loads(x) for x in out.read_text().splitlines()]
+
+
+@pytest.mark.parametrize(("fault", "extra", "code", "rungs"), [
+    (None, (), 0, 3), ("cached", (), 1, 1), ("short", (), 1, 2), ("stall", ("--deadline-s", "0.5"), 1, 1)])
+def test_ladder_checks_every_rung_cold_and_stops_at_the_first_failure(tmp_path, fault, extra, code, rungs):
+    fake = FakeFlare(fault=fault)
+    server, base = fake.serve()
+    try:
+        got, rows = run_ladder(tmp_path, base, "--lengths", "16,32,64", *extra)
+    finally:
+        server.shutdown()
+    assert got == code
+    assert [r["length"] for r in rows] == [16, 32, 64][:rungs]
+    assert [r["passed"] for r in rows] == [True] * (rungs - code) + [False] * code
+    assert all(r["prompt_tokens"] == r["length"] and r["cached_tokens"] == 0 for r in rows if r["passed"])
+    assert len({r["input_sha256"] for r in rows}) == rungs
+
+
+@pytest.mark.parametrize("extra", [("--lengths", "16,16"), ("--lengths", "32,16"), ("--deadline-s", "0")])
+def test_ladder_refuses_bad_arguments_and_an_existing_receipt(tmp_path, extra):
+    with pytest.raises(SystemExit):
+        run_ladder(tmp_path, "http://127.0.0.1:9", *extra)
+    old = tmp_path / "old.jsonl"
+    old.write_text("")
+    with pytest.raises(SystemExit):
+        run_ladder(tmp_path, "http://127.0.0.1:9", out=old)

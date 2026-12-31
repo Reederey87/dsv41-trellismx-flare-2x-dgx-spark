@@ -1,7 +1,7 @@
 # DeepSeek-V4.1-Flash-1214 on 2x DGX Spark (Flare)
 
 A kit to serve DeepSeek-V4.1-Flash-1214 on two NVIDIA DGX Spark (GB10) machines with the NVIDIA
-Hyperflare (Flare) v0.7.11 engine: Local Inference Lab's 2.65 bpw TrellisMX package with QAD,
+Hyperflare (Flare) v0.8.0 engine: Local Inference Lab's 2.65 bpw TrellisMX package with QAD,
 served by `windows/lil-gb10/`.
 
 ## Why this recipe for two DGX Sparks
@@ -9,7 +9,7 @@ served by `windows/lil-gb10/`.
 If you own two DGX Sparks and want DeepSeek-V4.1-Flash-1214 on them today, this is the recipe to
 deploy: the `windows/lil-gb10/` kit serving Local Inference Lab's
 [`DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE`](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE)
-package (`gb10` branch, deployment `gb10-tp2-cluster`) on NVIDIA's official Flare v0.7.11 engine. It
+package (`gb10` branch, deployment `gb10-tp2-cluster`) on NVIDIA's official Flare v0.8.0 engine. It
 runs in production on our own pair.
 
 ### Why this quant
@@ -46,7 +46,7 @@ runs in production on our own pair.
 
 ### What we measured on our pair
 
-Two DGX Sparks (GB10, 128 GB unified memory each), dual-rail RoCE, Flare v0.7.11, `--memory-limit
+Two DGX Sparks (GB10, 128 GB unified memory each), dual-rail RoCE, Flare v0.7.11 (the engine before v0.8.0), `--memory-limit
 -10G`, eight request slots, Engram on NVMe with a 1 GiB cache. Speed matrix on 2026-12-26, medians of
 three repetitions, 200-token answers to short prompts; receipts in the working folder.
 

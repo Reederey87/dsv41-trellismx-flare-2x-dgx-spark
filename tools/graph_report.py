@@ -1,6 +1,6 @@
 """Graph-selection report for a two-rank Flare core (TODO P0-2).
 
-Reads the `flare inspect --all --json --rank N` output of each rank and replays Flare v0.7.11's load-time
+Reads the `flare inspect --all --json --rank N` output of each rank and replays Flare's load-time
 graph selection (helios/src/runtime_core/selection.rs: `speculation`, the `retain` filters, the depth
 dedupe and the generation-geometry checks) for each MTP draft limit and concurrency. A limit passes only
 when every rule holds on both ranks and the selected catalogs match. Stdlib only:
@@ -58,7 +58,8 @@ def validate_widths(widths: list, what: str) -> None:
 
 
 def validate(doc: dict) -> None:
-    """The per-graph checks of selection.rs (v0.7.11 ~lines 380-470) that the inspect JSON allows."""
+    """The per-graph checks of selection.rs (v0.7.11 ~lines 380-470; v0.8.0 only adds the encode graph kind,
+    which text cores do not carry) that the inspect JSON allows."""
     s = doc.get("speculation") or {}
     cap = s.get("token_capacity") or 0
     chunk = (doc.get("model") or {}).get("prefill_chunk_size") or 0
@@ -383,7 +384,7 @@ def facts(doc: dict) -> dict:
 
 
 def markdown(rows: list[dict], fx: list[dict]) -> str:
-    out = ["# Graph-selection report (Flare v0.7.11 rules)", "",
+    out = ["# Graph-selection report (Flare v0.7.11 and v0.8.0 rules)", "",
            "Shape-level replay of the load-time selection. Limitations:", "",
            *[f"- {x}" for x in LIMITATIONS], "",
            "| MTP drafts | Concurrency | Result | Max depth by batch | Graphs kept | Reason |", "|---|---|---|---|---|---|"]

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
-# Window controller for the LIL 2.65 bpw GB10 control core on Flare v0.7.11 (2x DGX Spark, TP2).
+# Window controller for the LIL 2.65 bpw GB10 control core on Flare (2x DGX Spark, TP2; engine pinned in window.conf).
 # Runs on the head (spark1) as nvidia, from a staged copy of the kit (never from a checkout).
 #
 # Commands:
-#   install        both nodes: Flare v0.7.11 release binary, publisher profile, config (no downtime)
+#   install        both nodes: the pinned Flare release binary, publisher profile, config (no downtime)
 #   preflight      read-only checks on both nodes (no downtime)
 #   serve [--auto] (unit dsv41-lil-serve) fence and download when no window is open, then
 #                  wait-download, start, wait-ready, identity, smoke, keep, bench. The candidate stays serving.
