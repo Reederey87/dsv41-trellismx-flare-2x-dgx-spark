@@ -1,7 +1,11 @@
-# LIL 2.65 bpw control window (2x DGX Spark, Flare)
+# DeepSeek-V4.1-Flash-1214 window (2x DGX Spark, Flare)
 
-This window brings up the published `local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE`
-GB10 core (gb10 branch, commit `72eace01`, deployment `gb10-tp2-cluster`). It runs on the prebuilt
+Since 2026-12-31 this window serves aliasocracy's `WARMIND-1214-BVT33-PAIR8K-DUO-v4.0-Flare-GB10-TP2` GB10 core
+(gb10 branch, commit `1beb7a3d`, deployment `gb10-tp2-cluster`, `--max-concurrency 16`; publisher profile
+`warmind-publisher.json`, key `dc259b77...`). Before that it served the published
+`local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE` GB10 core (gb10 branch, commit `72eace01`,
+8 slots), which stays in the core cache for rollback; the rest of this page describes that core unless it says
+otherwise. It runs on the prebuilt
 Flare release binary pinned in `window.conf` (v0.8.0 since TODO P2-0; v0.7.11 before) across both Sparks. On 2026-12-26 the owner made it the cluster's
 production recipe: it keeps serving, and the production watchdog (below) starts it at boot
 and after a failure.
@@ -363,7 +367,8 @@ lost worker telemetry.
 - **Recovery restarts (TODO P0-1b).** The recovery unit is `Type=oneshot` with `Restart=on-failure`; for a
   oneshot unit a death by SIGTERM is a failure, so it restarts (checked on spark1, systemd 255). Adding
   `RestartForceExitStatus=` would make systemd 255 refuse to load the unit, so the kit never sets it.
-- **The shared store (TODO M-6).** `config.toml`, `trust.toml`, `lil-publisher.json`, `cores/` and `hf/` are
+- **The shared store (TODO M-6).** `config.toml`, `trust.toml`, the kit's publisher profile (`PUBLISHER_FILE`:
+  `lil-publisher.json` for the 2.65 bpw kits, `warmind-publisher.json` for WARMIND), `cores/` and `hf/` are
   shared by every kit. Outside an experiment, `install` is allowed only to the kit the production watchdog
   unit runs, or to any kit on a fresh cluster or after `window.sh disarm`; a timer merely stopped for the night,
   or a state that cannot be read, refuses. `window.sh store` prints a manifest on both nodes: the three

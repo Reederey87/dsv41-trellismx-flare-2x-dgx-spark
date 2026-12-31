@@ -141,7 +141,7 @@ common_argv() {
         --host 127.0.0.1 --port "$API_PORT" --served-model-name "$SERVED_NAME" \
         --max-concurrency "$MAX_CONCURRENCY" --memory-limit "$MEMORY_LIMIT" --kv-cache-limit memory \
         --embedding-table-storage disk --embedding-table-cache-size "$EMBED_CACHE" \
-        --core-cache "$R/cores" --publisher-keys "$R/lil-publisher.json" --trust-store "$R/trust.toml" \
+        --core-cache "$R/cores" --publisher-keys "$R/$PUBLISHER_FILE" --trust-store "$R/trust.toml" \
         --verify-weights --offline \
         --dangerously-accept-publisher "$PUBLISHER_NS" --dangerously-approve-key "$PUBLISHER_KEY_FPR"
 }
@@ -168,13 +168,13 @@ install_node() {  # runs on each node with window.conf in the environment
         rm -rf "$tmp"
     fi
     echo "$FLARE_EXE_SHA256  $BIN" | sha256sum -c --quiet -
-    if ! echo "$PUBLISHER_JSON_SHA256  $R/lil-publisher.json" | sha256sum -c --quiet - 2>/dev/null; then
+    if ! echo "$PUBLISHER_JSON_SHA256  $R/$PUBLISHER_FILE" | sha256sum -c --quiet - 2>/dev/null; then
         curl -fsSL --retry 3 -o "$R/.publisher.tmp" \
             "https://huggingface.co/$REPO/resolve/$REVISION/publisher.json"
         echo "$PUBLISHER_JSON_SHA256  $R/.publisher.tmp" | sha256sum -c --quiet -
-        mv "$R/.publisher.tmp" "$R/lil-publisher.json"
+        mv "$R/.publisher.tmp" "$R/$PUBLISHER_FILE"
     fi
-    echo "$PUBLISHER_JSON_SHA256  $R/lil-publisher.json" | sha256sum -c --quiet -
+    echo "$PUBLISHER_JSON_SHA256  $R/$PUBLISHER_FILE" | sha256sum -c --quiet -
     config_text > "$R/.config.tmp"
     mv "$R/.config.tmp" "$R/config.toml"
     printf '%s ok\n' "$(hostname)"
@@ -216,7 +216,7 @@ node_facts() {  # printed by both nodes; every probe failure prints ERR, never a
     v=$(df -B1 --output=avail "$R" | tail -1 | tr -dc 0-9) && [[ -n $v ]] && v=$((v >> 30)) || v=ERR  # rounded down
     echo "disk_free_gb=${v:-ERR}"
     v=$(du -s -BG "$R/cores" "$R/hf" | awk '{s += $1 + 0} END {print s + 0}') || v=ERR; echo "cores_gb=${v:-ERR}"
-    v=$(sha256sum "$R/lil-publisher.json" | cut -d' ' -f1) || v=ERR; echo "publisher=${v:-ERR}"
+    v=$(sha256sum "$R/$PUBLISHER_FILE" | cut -d' ' -f1) || v=ERR; echo "publisher=${v:-ERR}"
     v=$(sha256sum "$R/config.toml" | cut -d' ' -f1) || v=ERR; echo "config=${v:-ERR}"
     rc=0; pgrep -u "$CLUSTER_USER" -f "$R/bin/.*/flare (run|download)" >/dev/null || rc=$?
     case $rc in 0) echo stray=1 ;; 1) echo stray=0 ;; *) echo stray=ERR ;; esac
@@ -320,7 +320,7 @@ cmd_download() {
     local rank where
     local args=(download "$REPO" --config "$R/config.toml" --revision "$REVISION"
                 --tensor-parallel "$TENSOR_PARALLEL" --core-cache "$R/cores" --cache-dir "$R/hf"
-                --publisher-keys "$R/lil-publisher.json" --trust-store "$R/trust.toml")
+                --publisher-keys "$R/$PUBLISHER_FILE" --trust-store "$R/trust.toml")
     # stdout (the cache entry folder Flare prints) and the exit code go to their own files,
     # published atomically: a collected transient unit cannot tell success from "never ran".
     # Every start resolves the prepared local core offline, manual ones too (TODO M-6): a candidate binary must
@@ -1115,7 +1115,7 @@ cmd_watchdog() {  # timer-driven and short; it never stops serving itself (only 
 store_node() {  # runs on each node: the shared store's manifest, one line per item
     set -euo pipefail
     local f v d list
-    for f in trust.toml config.toml lil-publisher.json; do  # every probe is its own checked assignment
+    for f in trust.toml config.toml "$PUBLISHER_FILE"; do  # every probe is its own checked assignment
         if [[ -e $R/$f ]]; then v=$(sha256sum "$R/$f"); printf '%s %s\n' "$f" "${v%% *}"; else printf '%s absent\n' "$f"; fi
     done
     # Every directory, file and link under cores/ and hf/ by name, type, size and time (no content hashing:
@@ -1159,7 +1159,7 @@ cmd_probe() {  # serving stopped: both ranks resolve their cores offline with th
         if [[ $rank == 1 ]]; then where=peer; else where=here; fi
         if out=$("$where" "$BIN" download "$REPO" --config "$R/config.toml" --revision "$REVISION" --offline \
             --tensor-parallel "$TENSOR_PARALLEL" --core-cache "$R/cores" --cache-dir "$R/hf" \
-            --publisher-keys "$R/lil-publisher.json" --trust-store "$R/trust.toml" --rank "$rank" 2>&1); then
+            --publisher-keys "$R/$PUBLISHER_FILE" --trust-store "$R/trust.toml" --rank "$rank" 2>&1); then
             log "probe rank $rank: $(tail -n 1 <<<"$out")"
         else
             failed+=("rank $rank did not resolve offline with $BIN: $(tail -n 3 <<<"$out")")
@@ -1395,7 +1395,7 @@ cmd_resume() {  # undo a night stop without a reboot: remove the inhibitor and s
 
 inspect_rank() {  # WHERE RANK CORE: flare inspect of that rank's own core on its node, JSON on stdout (TODO P0-2)
     "$1" "$BIN" --config "$R/config.toml" inspect "$3" --core-cache "$R/cores" --deployment "$DEPLOYMENT" \
-        --rank "$2" --all --json --publisher-keys "$R/lil-publisher.json" --trust-store "$R/trust.toml"
+        --rank "$2" --all --json --publisher-keys "$R/$PUBLISHER_FILE" --trust-store "$R/trust.toml"
 }
 
 cmd_inspect() {  # OUTDIR CORE0 CORE1: both ranks' core descriptions, under the window lock, only while nothing serves
