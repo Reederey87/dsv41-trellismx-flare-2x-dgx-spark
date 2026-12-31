@@ -500,6 +500,23 @@ def test_an_aggregate_rate_that_the_tokens_and_wall_clock_do_not_give_is_not_sco
     assert e["verdict"] == "INCONCLUSIVE" and "missing, partial" in e["why"]
 
 
+def test_malformed_sizes_give_inconclusive_never_a_crash(tmp_path):
+    spec = dict(WIDE_SPEC, endpoints=dict(WIDE_SPEC["endpoints"], decode_c16=dict(
+        WIDE_SPEC["endpoints"]["decode_c16"], concurrency=None)))
+    assert gate.verdict(spec, abba(tmp_path, wide=(16,)))["endpoints"]["decode_c16"]["verdict"] == "INCONCLUSIVE"  # null: the matrix, which has no aggregate
+    for change in ({"wide_concurrency": None}, {"concurrency": [1, "2", 4, 8]}):
+        blocks = abba(tmp_path, wide=(16,))
+        for _, path in blocks:
+            edit(path, lambda rows, c=change: [dict(r, manifest=dict(r["manifest"], **c)) if "manifest" in r else r
+                                               for r in rows])
+        assert gate.verdict(WIDE_SPEC, blocks)["endpoints"]["decode_c16"]["verdict"] == "INCONCLUSIVE"
+    blocks = abba(tmp_path, wide=(16,))
+    edit(blocks[2][1], lambda rows: [dict(r, requests=[dict(q, completion_tokens=511.5) for q in r["requests"]],
+                                          aggregate_tok_s=511.5 * 16 / r["wall_s"]) if r.get("concurrency") == 16
+                                     else r for r in rows])
+    assert "missing, partial" in gate.verdict(WIDE_SPEC, blocks)["endpoints"]["decode_c16"]["why"]
+
+
 def test_concurrency_strata_follow_the_endpoint_sizes(tmp_path):
     spec = dict(WIDE_SPEC, strata=dict(WIDE_SPEC.get("strata", {}), decode_c16=["concurrency"]))
     result = gate.verdict(spec, abba(tmp_path, {"aggregate": 1.5}, wide=(16,)))

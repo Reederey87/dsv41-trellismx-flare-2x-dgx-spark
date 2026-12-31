@@ -372,8 +372,9 @@ lost worker telemetry.
   `lil-publisher.json` for the 2.65 bpw kits, `warmind-publisher.json` for WARMIND), `cores/` and `hf/` are
   shared by every kit. Outside an experiment, `install` is allowed only to the kit the production watchdog
   unit runs, or to any kit on a fresh cluster or after `window.sh disarm`; a timer merely stopped for the night,
-  or a state that cannot be read, refuses. `window.sh store` prints a manifest on both nodes: the three
-  files' digests (every `*-publisher.json` profile in the tree, so a kit also sees another kit's profile go),
+  or a state that cannot be read, refuses. `window.sh store` prints a manifest on both nodes: the digests of
+  `trust.toml`, `config.toml` and every `*-publisher.json` profile in the tree (so a kit also sees another kit's
+  profile go),
   and the name, type, size and time of every entry under `cores/` and `hf/` (no content
   hashes: about 192 GiB per core). Compare manifests made by the same kit. `window.sh store check FILE` compares it with an earlier one. `window.sh probe`, with
   serving stopped, resolves both ranks' cores offline with this kit's binary and fails if the store
@@ -389,7 +390,7 @@ lost worker telemetry.
   options and `--warmup basic|full` are the only ones `window.sh bench` passes on; the target, matrix, output
   and window label are the kit's. A full warm-up runs every prefill shape and speculative batch size once
   first. `BENCH_WIDE` (16) adds decode-only batches above the matrix, every rep (`--wide-concurrency`): they
-  measure total throughput past the slot cap and appear only in a gate spec that names them, through the
+  measure total throughput with every slot busy and appear only in a gate spec that names them, through the
   `aggregate` score (completion tokens per wall second) and an optional `min_gain_pct` (the lower bound must
   clear that gain); the matrix endpoints never score them. Each receipt names its window and the start of the server it measured (boot id and process start),
   so two receipts of one server can never count as two restarts. Each cell records the head's and the
@@ -448,8 +449,7 @@ lost worker telemetry.
 
   All four together pass an unchanged arm about 40% of the time at the registered noise if their errors were
   independent (they share requests, so the real figure is open until calibrated), so a quiet
-  arm is often INCONCLUSIVE until the six-task calibration (twice the decode sequences) registers its real
-  noise. A session noisier than registered lets a true loss through more often, as the last column shows; that
+  arm is often INCONCLUSIVE at the registered noise. A session noisier than registered lets a true loss through more often, as the last column shows; that
   is why the noise is recalibrated on the frozen workload. `--inject decode=-0.03` scales arm B's score (a
   fraction between -1 and 1) to show that a measured loss at the margin fails. The block order is part of the
   spec and must match exactly: an INCONCLUSIVE arm is not adopted, and more blocks mean a new window with a new

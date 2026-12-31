@@ -1114,9 +1114,12 @@ cmd_watchdog() {  # timer-driven and short; it never stops serving itself (only 
 
 store_node() {  # runs on each node: the shared store's manifest, one line per item
     set -euo pipefail
-    local f v d list
+    local f v d list files=(trust.toml config.toml "$PUBLISHER_FILE")
     # This kit's publisher profile and every other one in the tree, so a missing rollback profile shows too.
-    for f in trust.toml config.toml $( { echo "$PUBLISHER_FILE"; cd "$R" && compgen -G '*-publisher.json'; } | sort -u); do
+    for f in "$R"/*-publisher.json; do  # glob results come sorted
+        if [[ -e $f && ${f##*/} != "$PUBLISHER_FILE" ]]; then files+=("${f##*/}"); fi
+    done
+    for f in "${files[@]}"; do
         if [[ -e $R/$f ]]; then v=$(sha256sum "$R/$f"); printf '%s %s\n' "$f" "${v%% *}"; else printf '%s absent\n' "$f"; fi
     done
     # Every directory, file and link under cores/ and hf/ by name, type, size and time (no content hashing:

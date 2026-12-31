@@ -216,7 +216,7 @@ def decode_sample(record: dict, requests: list, concurrency: int) -> dict:
     delta = (counters(record) if whole else None) or {}
     tokens, wall = [r.get("completion_tokens") for r in requests], record.get("wall_s")
     aggregate = record.get("aggregate_tok_s")  # trusted only when it is what the tokens and the wall clock say
-    honest = (whole and positive(aggregate) and positive(wall) and all(count(t) and t > 0 for t in tokens)
+    honest = (whole and positive(aggregate) and positive(wall) and all(count(t) and t > 0 and float(t).is_integer() for t in tokens)
               and math.isclose(aggregate, sum(tokens) / wall, rel_tol=1e-9))
     return {"rates": rates if whole and all(positive(v) for v in rates) else None,
             "aggregate": aggregate if honest else None,
@@ -347,6 +347,7 @@ def design_problem(spec: dict, blocks: list[tuple[str, str]], read: list[dict]) 
             return f"the workload differs between blocks ({key})"
     m = read[0]["manifest"]
     if not all(isinstance(m.get(k), list) and m[k] for k in ("lengths", "concurrency", "tasks")) \
+            or any(type(c) is not int or c < 1 for c in m["concurrency"]) \
             or not isinstance(m.get("top_p"), dict) or not isinstance(m.get("reps"), int):
         return "the manifest does not state the full matrix (lengths, concurrency, tasks, samplers, reps)"
     expected = {("prefill", f"prefill|L{n}|C{c}", r) for n in m["lengths"] for c in m["concurrency"]
@@ -459,9 +460,11 @@ def verdict(spec: dict, blocks: list[tuple[str, str]], inject: dict | None = Non
     for name, endpoint in spec["endpoints"].items():
         # testing only: scale arm B's score of this endpoint
         scale = [1 + (inject or {}).get(name, 0) if arm == "B" else 1 for arm, _ in blocks]
-        m = read[0]["manifest"]  # an endpoint's registered sizes must all have been measured
-        sizes = m.get("concurrency", []) + (m.get("wide_concurrency", []) if SCORES[endpoint["score"]] == "decode" else [])
-        missing = [c for c in endpoint.get("concurrency", []) if c not in sizes]
+        missing = []
+        if not problem:  # the design is valid, so the manifest's sizes are lists of integers
+            m = read[0]["manifest"]  # an endpoint's registered sizes must all have been measured
+            sizes = m["concurrency"] + (m.get("wide_concurrency", []) if SCORES[endpoint["score"]] == "decode" else [])
+            missing = [c for c in endpoint.get("concurrency") or [] if c not in sizes]
         if problem or missing:
             endpoints[name] = {"verdict": "INCONCLUSIVE",
                                "why": problem or f"the bench measured no batch of {missing[0]} for this endpoint"}
