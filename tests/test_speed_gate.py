@@ -65,11 +65,11 @@ def decode_row(task, rep, conc, rate, accept, step):
 
 
 def receipt(path: Path, scale: dict, rng: random.Random, block_noise=0.003, rep_noise=0.005, foreign=0, reps=3,
-            **manifest_change):
+            wide=(), **manifest_change):
     """One bench file: every prefill and decode cell, with block-level and rep-level noise. scale["decode_c1"]
     changes only the batch-1 decode rates."""
-    block = {k: 1 + rng.gauss(0, block_noise) for k in ENDPOINTS}
-    head = manifest(f"lil-{path.stem}", reps, **manifest_change)
+    block = {k: 1 + rng.gauss(0, block_noise) for k in (*ENDPOINTS, "aggregate")}
+    head = manifest(f"lil-{path.stem}", reps, **(({"wide_concurrency": list(wide)} if wide else {}) | manifest_change))
     rows = [{"manifest": head}]
     for rep in range(head["c1_reps"]):
         for conc in CONCURRENCY:
@@ -87,6 +87,15 @@ def receipt(path: Path, scale: dict, rng: random.Random, block_noise=0.003, rep_
                 accept = 2.5 * scale.get("acceptance", 1) * block["acceptance"] * (1 + rng.gauss(0, rep_noise))
                 step = 20 * scale.get("step_c1", 1) * block["step_c1"] * (1 + rng.gauss(0, rep_noise))
                 rows.append(decode_row(task, rep, conc, rate, accept, step))
+        for conc in wide if rep < reps else ():  # decode-only batches above the matrix
+            for task in TASKS:
+                row = decode_row(task, rep, conc, 20, 2.5, 20)
+                for r in row["requests"]:
+                    r["completion_tokens"] = 512
+                rate = 150 * scale.get("aggregate", 1) * block["aggregate"] * (1 + rng.gauss(0, rep_noise))
+                row["wall_s"] = 512 * conc / rate
+                row["aggregate_tok_s"] = 512 * conc / row["wall_s"]  # as the bench derives it
+                rows.append(row)
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     return str(path)
 
@@ -442,6 +451,78 @@ def test_an_unregistered_concurrency_or_an_empty_gate_is_refused(tmp_path):
         gate.check_spec(dict(gate.DEFAULT_SPEC, design="ABB"))
 
 
+WIDE_SPEC = dict(gate.DEFAULT_SPEC, endpoints=dict(gate.DEFAULT_SPEC["endpoints"], decode_c16={
+    "score": "aggregate", "concurrency": [16], "margin_pct": 3.0, "noise_pct": 2.0, "noise_df": 1,
+    "min_gain_pct": 15.0, "gated": True}))
+
+
+@pytest.mark.parametrize(("gain", "verdict", "overall"), [(1.5, "PASS", "ADOPT-OK"), (1.05, "INCONCLUSIVE", "INCONCLUSIVE"),
+                                                          (0.8, "REGRESSION", "REVERT")])
+def test_a_wide_batch_must_clear_its_registered_gain(tmp_path, gain, verdict, overall):
+    result = gate.verdict(WIDE_SPEC, abba(tmp_path, {"aggregate": gain}, block_noise=0.001, wide=(16,)))
+    e = result["endpoints"]["decode_c16"]
+    assert e["verdict"] == verdict and result["overall"] == overall, e
+    assert result["endpoints"]["decode"]["verdict"] == "PASS"
+    assert result["endpoints"]["decode"]["cells"] == len(TASKS) * len(CONCURRENCY)  # the wide cells stay out
+    assert e["cells"] == len(TASKS) and "gain > +15.0%" in gate.markdown(result)
+
+
+def test_wide_batches_must_match_between_blocks_and_be_complete(tmp_path):
+    blocks = abba(tmp_path, wide=(16,))
+    edit(blocks[3][1], lambda rows: [r for r in rows if not (r.get("concurrency") == 16 and r.get("rep") == 0)])
+    assert "full registered matrix" in why(gate.verdict(WIDE_SPEC, blocks))
+    blocks = abba(tmp_path, wide=(16,))
+    edit(blocks[1][1], lambda rows: [dict(r, manifest=dict(r["manifest"], wide_concurrency=[12])) if "manifest" in r
+                                     else r for r in rows])
+    assert "wide_concurrency" in why(gate.verdict(WIDE_SPEC, blocks))
+    assert "above the matrix" in why(gate.verdict(gate.DEFAULT_SPEC, abba(tmp_path, wide=(8,))))
+    assert "above the matrix" in why(gate.verdict(gate.DEFAULT_SPEC, abba(tmp_path, wide=(3,))))
+    with pytest.raises(ValueError, match="min_gain_pct"):
+        gate.check_spec(dict(WIDE_SPEC, endpoints=dict(WIDE_SPEC["endpoints"], decode_c16=dict(
+            WIDE_SPEC["endpoints"]["decode_c16"], min_gain_pct=0))))
+
+
+def test_a_wide_endpoint_needs_every_registered_size_and_shows_its_gain_when_it_cannot_judge(tmp_path):
+    spec = dict(WIDE_SPEC, endpoints=dict(WIDE_SPEC["endpoints"], decode_c16=dict(
+        WIDE_SPEC["endpoints"]["decode_c16"], concurrency=[12, 16])))
+    result = gate.verdict(spec, abba(tmp_path, {"aggregate": 1.5}, wide=(16,)))
+    e = result["endpoints"]["decode_c16"]
+    assert e["verdict"] == "INCONCLUSIVE" and "no batch of 12" in e["why"] and result["overall"] == "INCONCLUSIVE"
+    assert result["endpoints"]["decode"]["verdict"] == "PASS"  # the other endpoints are still judged
+    assert "gain > +15.0%" in gate.markdown(result)
+
+
+def test_an_aggregate_rate_that_the_tokens_and_wall_clock_do_not_give_is_not_scored(tmp_path):
+    blocks = abba(tmp_path, wide=(16,))
+    edit(blocks[1][1], lambda rows: [dict(r, aggregate_tok_s=r["aggregate_tok_s"] * 1.5) if r.get("concurrency") == 16
+                                     else r for r in rows])
+    e = gate.verdict(WIDE_SPEC, blocks)["endpoints"]["decode_c16"]
+    assert e["verdict"] == "INCONCLUSIVE" and "missing, partial" in e["why"]
+
+
+def test_malformed_sizes_give_inconclusive_never_a_crash(tmp_path):
+    spec = dict(WIDE_SPEC, endpoints=dict(WIDE_SPEC["endpoints"], decode_c16=dict(
+        WIDE_SPEC["endpoints"]["decode_c16"], concurrency=None)))
+    assert gate.verdict(spec, abba(tmp_path, wide=(16,)))["endpoints"]["decode_c16"]["verdict"] == "INCONCLUSIVE"  # null: the matrix, which has no aggregate
+    for change in ({"wide_concurrency": None}, {"concurrency": [1, "2", 4, 8]}):
+        blocks = abba(tmp_path, wide=(16,))
+        for _, path in blocks:
+            edit(path, lambda rows, c=change: [dict(r, manifest=dict(r["manifest"], **c)) if "manifest" in r else r
+                                               for r in rows])
+        assert gate.verdict(WIDE_SPEC, blocks)["endpoints"]["decode_c16"]["verdict"] == "INCONCLUSIVE"
+    blocks = abba(tmp_path, wide=(16,))
+    edit(blocks[2][1], lambda rows: [dict(r, requests=[dict(q, completion_tokens=511.5) for q in r["requests"]],
+                                          aggregate_tok_s=511.5 * 16 / r["wall_s"]) if r.get("concurrency") == 16
+                                     else r for r in rows])
+    assert "missing, partial" in gate.verdict(WIDE_SPEC, blocks)["endpoints"]["decode_c16"]["why"]
+
+
+def test_concurrency_strata_follow_the_endpoint_sizes(tmp_path):
+    spec = dict(WIDE_SPEC, strata=dict(WIDE_SPEC.get("strata", {}), decode_c16=["concurrency"]))
+    result = gate.verdict(spec, abba(tmp_path, {"aggregate": 1.5}, wide=(16,)))
+    assert [k for k in result["strata"] if k.startswith("decode_c16:")] == ["decode_c16:C16"]
+
+
 def test_a_measured_effect_at_the_margin_never_passes(tmp_path):
     for name, endpoint in gate.DEFAULT_SPEC["endpoints"].items():
         margin = endpoint["margin_pct"] / 100
@@ -580,7 +661,7 @@ def tokenizer(tmp_path):
     return path
 
 
-def run_bench(tmp_path, base, name, monkeypatch):
+def run_bench(tmp_path, base, name, monkeypatch, *extra):
     sys.path.insert(0, str(WINDOW))
     try:
         bench = load(WINDOW / "bench.py")
@@ -590,7 +671,7 @@ def run_bench(tmp_path, base, name, monkeypatch):
     out = tmp_path / name.split(".")[0] / name  # its own folder: the window label
     monkeypatch.setattr(sys, "argv", ["bench.py", "--base", base, "--tokenizer", str(tokenizer(tmp_path)), "--out",
                                       str(out), "--model", "m", "--reps", "2", "--lengths", "16,32", "--concurrency",
-                                      "1,2", "--decode-tokens", "4", "--slot-cap", "2", "--warmup", "full"])
+                                      "1,2", "--decode-tokens", "4", "--slot-cap", "2", "--warmup", "full", *extra])
     bench.main()
     return out
 
@@ -613,6 +694,31 @@ def test_bench_records_cells_the_gate_reads(tmp_path, monkeypatch):
     assert set(result["endpoints"]) == set(ENDPOINTS) and not result["failed_cells"]
     assert sum(1 for r in decode if r["concurrency"] == 1) == 6 * 8  # six tasks, the default 8 batch-1 reps
     assert all("effect_pct" in e for e in result["endpoints"].values()), result["endpoints"]
+
+
+def test_bench_wide_batches_are_decode_only_every_rep_and_scored_by_aggregate(tmp_path, monkeypatch):
+    fake = FakeFlare()
+    server, base = fake.serve()
+    try:
+        files = [run_bench(tmp_path, base, f"{n}.jsonl", monkeypatch, "--wide-concurrency", "3")
+                 for n in ("a1", "b1", "b2", "a2")]
+    finally:
+        server.shutdown()
+    lines = [json.loads(x) for x in files[0].read_text().splitlines()]
+    assert lines[0]["manifest"]["wide_concurrency"] == [3]
+    wide = [r for r in lines[1:] if r.get("concurrency") == 3]
+    assert {r["kind"] for r in wide} == {"decode"} and {r["rep"] for r in wide} == {0, 1} and len(wide) == 12
+    assert all(len(r["requests"]) == 3 and r["aggregate_tok_s"] > 0 for r in wide)
+    spec = dict(WIDE_SPEC, endpoints=dict(WIDE_SPEC["endpoints"], decode_c16=dict(
+        WIDE_SPEC["endpoints"]["decode_c16"], concurrency=[3])))
+    result = gate.verdict(spec, list(zip("ABBA", map(str, files), strict=True)))
+    assert not result["failed_cells"] and "effect_pct" in result["endpoints"]["decode_c16"], result["endpoints"]
+
+
+@pytest.mark.parametrize("wide", ["2", "0", "x", "3,3", "3,", ",3"])
+def test_bench_refuses_a_wide_batch_inside_the_matrix_or_not_a_size(tmp_path, monkeypatch, wide):
+    with pytest.raises(SystemExit):
+        run_bench(tmp_path, "http://127.0.0.1:9", "bad.jsonl", monkeypatch, "--wide-concurrency", wide)
 
 
 def test_bench_counts_requests_nobody_in_the_bench_sent(tmp_path, monkeypatch):

@@ -173,6 +173,9 @@ def main():
     parser.add_argument("--seed", type=int, default=20261115)
     parser.add_argument("--lengths", default="8192,16384,32768,65536,131072")
     parser.add_argument("--concurrency", default="1,2,4,8")
+    parser.add_argument("--wide-concurrency", default="",
+                        help="decode-only batches above the matrix, every rep (e.g. 16): aggregate throughput "
+                             "past the slot cap; no prefill rows")
     parser.add_argument("--decode-tokens", type=int, default=512)
     parser.add_argument("--slot-cap", type=int, required=True)
     parser.add_argument("--sampler", choices=("deepseek", "glm", "both"), default="deepseek")
@@ -183,8 +186,14 @@ def main():
     parser.add_argument("--server-pid", type=int, help="rank 0's MainPID (window.sh passes it), for server_start")
     args = parser.parse_args()
     args.base = args.base.rstrip("/")
+    try:
+        wide = [int(x) for x in args.wide_concurrency.split(",")] if args.wide_concurrency else []
+    except ValueError:
+        parser.error("--wide-concurrency takes comma-separated batch sizes")
     if args.reps < 1 or args.decode_tokens < 2 or args.c1_reps < args.reps:
         parser.error("positive reps, --c1-reps at least --reps and decode budget >=2 required")
+    if len(set(wide)) != len(wide) or any(c <= max(map(int, args.concurrency.split(","))) for c in wide):
+        parser.error("--wide-concurrency takes distinct batch sizes above every --concurrency")
     samplers = list(SAMPLERS) if args.sampler == "both" else [args.sampler]
     vocab = vocabulary(args.tokenizer)
     cap = server_cap(args.base, args.model)
@@ -197,6 +206,7 @@ def main():
                 "reps": args.reps, "c1_reps": args.c1_reps, "decode_budget": args.decode_tokens,
                 "lengths": [int(x) for x in args.lengths.split(",")],
                 "concurrency": [int(x) for x in args.concurrency.split(",")],
+                **({"wide_concurrency": wide} if wide else {}),  # absent when unused: older receipts match
                 "foreign_requests_definition": "flare_http_requests_total delta minus the requests the cell sent",
                 "decode_rate_definition": "completion_tokens / (stream_end - first_output); includes first burst",
                 "p99_itl_definition": "p99 gap between non-empty SSE chunks (a chunk may carry several tokens)",
@@ -284,7 +294,7 @@ def main():
                     item = body(args.seed)
                     item.update(prompt=prompt_ids(vocab, length, [args.seed, "warm", length]), max_tokens=1)
                     stream(args.base, "/v1/completions", item)
-            for concurrency in map(int, args.concurrency.split(",")):  # every speculative batch size once
+            for concurrency in [*map(int, args.concurrency.split(",")), *wide]:  # every batch size once
                 bodies = []
                 for i in range(concurrency):
                     item = body(args.seed + i)
@@ -345,6 +355,8 @@ def main():
                         row["prefill_tok_s"] = row["prompt_tokens"] / row["ttft_s"]
                     emit({"kind": "prefill", "rep": rep, "concurrency": concurrency, "length": length,
                           "slot_cap": args.slot_cap, "wall_s": wall, "requests": rows, **extra})
+                decode(rep, concurrency)
+            for concurrency in wide:
                 decode(rep, concurrency)
         if 1 in map(int, args.concurrency.split(",")):  # the extra batch-1 decode reps
             for rep in range(args.reps, args.c1_reps):

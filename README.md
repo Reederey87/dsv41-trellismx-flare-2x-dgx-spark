@@ -1,8 +1,17 @@
 # DeepSeek-V4.1-Flash-1214 on 2x DGX Spark (Flare)
 
 A kit to serve DeepSeek-V4.1-Flash-1214 on two NVIDIA DGX Spark (GB10) machines with the NVIDIA
-Hyperflare (Flare) v0.8.0 engine: Local Inference Lab's 2.65 bpw TrellisMX package with QAD,
-served by `windows/lil-gb10/`.
+Hyperflare (Flare) v0.8.0 engine, served by `windows/lil-gb10/`.
+
+**Current core (2026-12-31): aliasocracy's
+[WARMIND-1214 GB10 TP2 package](https://huggingface.co/aliasocracy/WARMIND-1214-BVT33-PAIR8K-DUO-v4.0-Flare-GB10-TP2)**
+(gb10 branch, commit `1beb7a3d`, deployment `gb10-tp2-cluster`, 16 slots): the BVT v3.3 codec with the PAIR8K
+2.60 bpw MoE bank and the QAD v2.2 spine, MTP-7. Its publisher reports about 5x the KV pool of the
+2.65 bpw package below on the same memory. It carries a per-request steering dial,
+`core_parameters.steering_scale` (0.0, the default when omitted, is the stock QAD v2.2 model; 1.0 lifts
+refusals); the kit sets no server-wide value, so a client that does not send it gets the stock model.
+The sections below describe the Local Inference Lab 2.65 bpw package the kit served until then; it stays
+in the core cache as the rollback.
 
 ## Why this recipe for two DGX Sparks
 

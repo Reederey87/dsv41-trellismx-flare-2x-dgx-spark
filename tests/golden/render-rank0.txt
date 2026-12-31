@@ -21,7 +21,7 @@ gb10-tp2-cluster
 --served-model-name
 deepseek-v4.1-lil-2.65
 --max-concurrency
-8
+16
 --memory-limit
 -10G
 --kv-cache-limit
@@ -33,12 +33,12 @@ disk
 --core-cache
 /home/nvidia/dsv41-flare/cores
 --publisher-keys
-/home/nvidia/dsv41-flare/lil-publisher.json
+/home/nvidia/dsv41-flare/warmind-publisher.json
 --trust-store
 /home/nvidia/dsv41-flare/trust.toml
 --verify-weights
 --offline
 --dangerously-accept-publisher
-local-inference-lab
+aliasocracy
 --dangerously-approve-key
-937c0143f6856d3ee8ad164f62e3d804bd825d7a8750d0accb9a5849f703a8c1
+dc259b77079e483dca2e23214648330e383bfa25c159d0c57763b3189f4b52b2

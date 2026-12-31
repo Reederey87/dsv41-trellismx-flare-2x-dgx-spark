@@ -2,7 +2,8 @@
 
 | Project | Use in this kit | Licence |
 |---|---|---|
-| [DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE) (Local Inference Lab) | The package the recipe serves (`gb10` branch, signed `gb10-tp2-cluster` deployment); its model card's quality and speed figures | MIT |
+| [DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE](https://huggingface.co/local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE) (Local Inference Lab) | The package the recipe served until 2026-12-31, kept for rollback (`gb10` branch, signed `gb10-tp2-cluster` deployment); its model card's quality and speed figures | MIT |
+| [WARMIND-1214 BVT33 PAIR8K DUO GB10 TP2](https://huggingface.co/aliasocracy/WARMIND-1214-BVT33-PAIR8K-DUO-v4.0-Flare-GB10-TP2) (aliasocracy; codec by eidonix, PAIR8K and QAD by Festr with Brandon Music, steering sidecar by Joshua Cartu) | The package the recipe serves since 2026-12-31 (`gb10` branch, signed `gb10-tp2-cluster` deployment); its model card's speed and memory figures | MIT |
 | [TrellisMX sub-3-bit kit](https://github.com/brandonmmusic-max/trellismx-sub3bit-engram-kit) (Brandon M. Music) | The four-rate per-expert format the served package builds on | no licence stated in the repository |
 | [DeepSeek-V4.1-Flash-1214](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) | The base model the package is quantized from; its tokenizer | MIT |
 | NVIDIA Hyperflare inference (Flare) | Serving engine | Apache-2.0 |

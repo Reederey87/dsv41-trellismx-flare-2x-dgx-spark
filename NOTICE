@@ -7,6 +7,7 @@ licences apply to them:
 
 - NVIDIA Hyperflare inference engine (Flare) - Apache-2.0,
   Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES
+- WARMIND-1214-BVT33-PAIR8K-DUO-v4.0-Flare-GB10-TP2 package (aliasocracy) - MIT
 - DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE package (local-inference-lab) - MIT
 - DeepSeek-V4.1-Flash-1214 tokenizer (deepseek-ai) - MIT
 
