@@ -23,6 +23,10 @@ Design (pre-registered in the spec, never tuned on the data it judges):
     step_c1     reported, not gated: concurrency-1 verification rounds per client-visible decode second,
                 sum(rounds) / sum(decode time). It separates a step-speed change from an acceptance change; it
                 is not a pure compute measure (adaptive draft depth follows the text).
+    aggregate   for a spec that names it (a concurrency-cap window): the geometric mean over the endpoint's
+                decode cells of each cell's completion tokens / wall time, queueing included.
+  Decode endpoints with no concurrency list score the manifest's matrix only, never the bench's wide
+  (decode-only, above the matrix) batches.
   The effect is the mean over n pairs of d = log(B score / A score), reported as a percentage.
 - Noise is registered in the spec: noise_pct is the standard deviation of one block's score between restarts
   of the same recipe (sigma), with its degrees of freedom, measured on earlier receipts and replaced by each A/A
@@ -38,6 +42,7 @@ Design (pre-registered in the spec, never tuned on the data it judges):
     PASS          lower bound > -m      (non-inferior)
     REGRESSION    upper bound < -m      (a robust regression)
     INCONCLUSIVE  anything else, a missing metric, a failed cell, or fewer blocks than the spec asks for.
+  An endpoint with min_gain_pct g (a treatment that must buy something) passes only on lower bound > +g.
   Overall: ADOPT-OK only when every gated endpoint passes; REVERT on any regression; else INCONCLUSIVE,
   which blocks adoption.
 - A cell with any foreign request (flare_http_requests_total moved by more than the bench sent), or whose
@@ -137,6 +142,8 @@ def check_spec(spec: dict) -> None:
             raise ValueError(f"{name}: the spec must register the block-to-block noise (noise_pct, noise_df >= 1)")
         if endpoint.get("score") not in SCORES:
             raise ValueError(f"{name}: score must be one of {sorted(SCORES)}")
+        if "min_gain_pct" in endpoint and not (positive(endpoint["min_gain_pct"]) and endpoint["min_gain_pct"] < 100):
+            raise ValueError(f"{name}: min_gain_pct must be a positive percentage under 100")
         only = endpoint.get("concurrency")
         if only is not None and (not isinstance(only, list) or not only or any(type(c) is not int for c in only)):
             raise ValueError(f"{name}: concurrency must be a non-empty list of integers")
@@ -161,7 +168,7 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 IDENTITY = {"window": re.compile(r"[A-Za-z0-9._-]+"), "server_start": re.compile(r"[0-9a-f-]{36}:[0-9]+")}
 WORKLOAD = ("schema", "engine", "seed", "model", "tokenizer_sha256", "temperature", "top_p", "reps", "c1_reps",
             "decode_budget",
-            "warmup", "tasks", "max_model_len", "lengths", "concurrency")
+            "warmup", "tasks", "max_model_len", "lengths", "concurrency", "wide_concurrency")
 KINDS = ("prefill", "decode")
 
 
@@ -207,7 +214,9 @@ def decode_sample(record: dict, requests: list, concurrency: int) -> dict:
     rates = [r.get("decode_tok_s") for r in requests]
     spans = [r.get("decode_span_s") for r in requests]
     delta = (counters(record) if whole else None) or {}
+    aggregate = record.get("aggregate_tok_s")
     return {"rates": rates if whole and all(positive(v) for v in rates) else None,
+            "aggregate": aggregate if whole and positive(aggregate) else None,
             "span": sum(spans) if whole and all(positive(v) for v in spans) else None,
             **{k: delta.get(k) for k in ("accepted", "drafts", "rounds")}}
 
@@ -290,15 +299,22 @@ def round_rate(samples: list) -> float | None:
     return sum(s["rounds"] for s in samples) / sum(s["span"] for s in samples)
 
 
-SCORES = {"cells": "prefill", "sequences": "decode", "pooled": "decode", "round_rate": "decode"}
+def aggregate(samples: list) -> float | None:
+    if not samples or not all(s["aggregate"] for s in samples):
+        return None
+    return math.exp(statistics.fmean(math.log(s["aggregate"]) for s in samples))
+
+
+SCORES = {"cells": "prefill", "sequences": "decode", "pooled": "decode", "round_rate": "decode",
+          "aggregate": "decode"}
 
 
 def endpoint_cells(spec: dict, name: str, block: dict) -> dict:
     """The cells one endpoint scores: {cell: {rep: sample}}."""
     endpoint = spec["endpoints"][name]
     cells = block["rows"][SCORES[endpoint["score"]]]
-    only = endpoint.get("concurrency")
-    return {c: r for c, r in cells.items() if only is None or int(c.rsplit("|C", 1)[-1]) in only}
+    only = endpoint.get("concurrency") or block["manifest"].get("concurrency") or []
+    return {c: r for c, r in cells.items() if int(c.rsplit("|C", 1)[-1]) in only}
 
 
 def score(spec: dict, name: str, cells: dict) -> float | None:
@@ -306,7 +322,8 @@ def score(spec: dict, name: str, cells: dict) -> float | None:
     if kind == "cells":
         return block_score(spec, cells)
     samples = [sample for reps in cells.values() for sample in reps.values()]
-    return {"sequences": sequences, "pooled": pooled, "round_rate": round_rate}[kind](samples) if samples else None
+    return ({"sequences": sequences, "pooled": pooled, "round_rate": round_rate, "aggregate": aggregate}[kind](samples)
+            if samples else None)
 
 
 # --- the verdict --------------------------------------------------------------------------------------
@@ -336,6 +353,11 @@ def design_problem(spec: dict, blocks: list[tuple[str, str]], read: list[dict]) 
         return "the manifest's c1_reps is not a count of at least reps"
     expected |= {("decode", f"decode|{t}|{s}|C{c}", r) for t in m["tasks"] for s in m["top_p"]
                  for c in m["concurrency"] for r in range(c1_reps if c == 1 else m["reps"])}
+    wide = m.get("wide_concurrency") or []
+    if not isinstance(wide, list) or any(type(c) is not int or c < 1 or c in m["concurrency"] for c in wide):
+        return "the manifest's wide_concurrency is not a list of batch sizes outside the matrix"
+    expected |= {("decode", f"decode|{t}|{s}|C{c}", r) for t in m["tasks"] for s in m["top_p"] for c in wide
+                 for r in range(m["reps"])}
     for b in read:
         keys = {(kind, cell, rep) for kind, cells in b["rows"].items() for cell, reps in cells.items()
                 for rep in reps}
@@ -381,10 +403,17 @@ def endpoint_verdict(spec, name, cells, pair_index, scale=None):
         result["verdict"] = "INCONCLUSIVE"
         result["why"] = (f"the pairs disagree {ratio:.1f}x more than the registered noise allows "
                          f"(limit {spec['session_noise_max_ratio']}): recalibrate before judging")
-    elif math.log(1 - margin) < lo:
-        result["verdict"] = "PASS"
     elif hi < math.log(1 - margin):
         result["verdict"] = "REGRESSION"
+    elif "min_gain_pct" in endpoint:
+        result["min_gain_pct"] = endpoint["min_gain_pct"]
+        if math.log(1 + endpoint["min_gain_pct"] / 100) < lo:
+            result["verdict"] = "PASS"
+        else:
+            result["verdict"] = "INCONCLUSIVE"
+            result["why"] = f"the lower bound does not clear the required gain of +{endpoint['min_gain_pct']}%"
+    elif math.log(1 - margin) < lo:
+        result["verdict"] = "PASS"
     else:
         result["verdict"] = "INCONCLUSIVE"
         result["why"] = "the interval crosses the margin: too little precision to call it"
@@ -456,6 +485,7 @@ def markdown(result: dict) -> str:
             continue
         bounds = f"[{e['lower_pct']}%, {e['upper_pct']}%]" if "lower_pct" in e else "not calibrated"
         margin = f"-{e['margin_pct']}%" if "margin_pct" in e else ""
+        margin += f", gain > +{e['min_gain_pct']}%" if "min_gain_pct" in e else ""
         lines.append(f"| {name} | {gated} | {e['verdict']} | {e['effect_pct']}% | {bounds} | {margin} | "
                      f"{e['per_pair_pct']} |")
         if e.get("why") and "lower_pct" in e:

@@ -558,7 +558,7 @@ cmd_bench() {  # [--sampler deepseek|glm|both] [--warmup basic|full]; receipts c
     /usr/bin/python3 "$KIT/bench.py" --base "http://127.0.0.1:$API_PORT" --tokenizer "$R/tokenizer.json" \
         --model "$SERVED_NAME" --slot-cap "$MAX_CONCURRENCY" --reps "$BENCH_REPS" \
         --decode-tokens "$BENCH_DECODE_TOKENS" --seed "$BENCH_SEED" --worker "$WORKER" --window "$label" \
-        --server-pid "${pid:-0}" --out "$out" ${extra[@]+"${extra[@]}"} || rc=$?
+        --wide-concurrency "${BENCH_WIDE:-}" --server-pid "${pid:-0}" --out "$out" ${extra[@]+"${extra[@]}"} || rc=$?
     (( rc == 0 )) || die "bench failed (rc $rc)"
     ! gate_listening || die "the client gate is open after the bench; $out may hold client requests"
     bind_window "$label" || die "window $label closed during the bench; $out is not a receipt of a stable window"
