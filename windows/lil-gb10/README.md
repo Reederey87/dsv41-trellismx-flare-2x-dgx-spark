@@ -1,14 +1,15 @@
 # DeepSeek-V4.1-Flash-1214 window (2x DGX Spark, Flare)
 
-Since 2026-12-31 this window serves aliasocracy's `WARMIND-1214-BVT33-PAIR8K-DUO-v4.0-Flare-GB10-TP2` GB10 core
-(gb10 branch, commit `1beb7a3d`, deployment `gb10-tp2-cluster`, `--max-concurrency 16`; publisher profile
-`warmind-publisher.json`, key `dc259b77...`). Before that it served the published
-`local-inference-lab/DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE` GB10 core (gb10 branch, commit `72eace01`,
-8 slots), which stays in the core cache for rollback; the rest of this page describes that core unless it says
-otherwise. It runs on the prebuilt
-Flare release binary pinned in `window.conf` (v0.8.0 since TODO P2-0; v0.7.11 before) across both Sparks. On 2026-12-26 the owner made it the cluster's
-production recipe: it keeps serving, and the production watchdog (below) starts it at boot
-and after a failure.
+The production recipe for the cluster. Since 2026-12-31 it serves aliasocracy's
+`WARMIND-1214-BVT33-PAIR8K-DUO-v4.0-Flare-GB10-TP2` core (gb10 branch, commit `1beb7a3d`, v4.2 core
+`gb10-tp2-202612300611`, deployment `gb10-tp2-cluster`, `--max-concurrency 16`; publisher profile
+`warmind-publisher.json`, key `dc259b77...`) on the official Flare v0.8.0 release binary pinned in
+`window.conf`, across both Sparks. The production watchdog (below) starts it at boot and after a failure.
+
+The previous core, Local Inference Lab's `DeepSeek-V4.1-Flash-1214-TrellisMX-2.65bpw-FLARE` (commit
+`72eace01`, 8 slots, profile `lil-publisher.json`), stays in the core cache; kits `c2c1ffa13f5c` (v0.7.11) and
+`4f20e9f9162b` (v0.8.0) serve it as the rollback. Figures on this page that name 8 slots, `72eace01` or
+v0.7.11 describe that core and are kept as history.
 
 ## GLM is never loaded (owner decision, 2026-12-26)
 
@@ -25,7 +26,7 @@ start it.
 | Engine | official `flare-linux-arm64.tgz` from tag v0.8.0 (commit `73a95ac8`; v0.7.11, commit `bf94837e`, before TODO P2-0); archive and extracted executable sha256 pinned in `window.conf` |
 | Core | downloaded per rank with `flare download --rank N --tensor-parallel 2` at the pinned revision; each rank serves the cache entry its own download printed, with `--prestaged --tensor-parallel 2 --deployment gb10-tp2-cluster` (Flare's mode for independently acquired rank-local cores) |
 | Trust | publisher profile pinned by sha256; signing key pinned by fingerprint; private `trust.toml` and `config.toml` under the runtime tree (`~/.config/flare` is never read or written) |
-| Serving | rank 0 on the head, rank 1 on the worker, each given its own core path, loopback port 8002, rendezvous on the fabric at port 29810, `--memory-limit -10G` (window 2; the model card's `-12G` in window 1) `--kv-cache-limit memory --embedding-table-storage disk --embedding-table-cache-size 1GiB` (model card settings), plus `--max-concurrency 16` (WARMIND, the publisher's benchmark server; the LIL rollback kit keeps 8) |
+| Serving | rank 0 on the head, rank 1 on the worker, each given its own core path, loopback port 8002, rendezvous on the fabric at port 29810, `--memory-limit -10G` (see History below) `--kv-cache-limit memory --embedding-table-storage disk --embedding-table-cache-size 1GiB` (model card settings), plus `--max-concurrency 16` (WARMIND, the publisher's benchmark server; the LIL rollback kit keeps 8) |
 | Units | every candidate unit is transient (`dsv41-lil-*`); rank and watchdog units have lifetime cap `RANK_MAX_S` (now `infinity`, see serve), downloads `DOWNLOAD_TIMEOUT_S`; each rank is bound (`BindsTo=`) to its own node's memory watchdog. The persistent units are the production watchdog timer and service on the head (`window.sh arm`) and, during an experiment, the recovery timer and service (`window.sh experiment begin`) |
 
 ## Procedure
@@ -475,64 +476,37 @@ lost worker telemetry.
   `/usr/bin/python3 KIT/ladder.py --base http://127.0.0.1:8002 --tokenizer KIT/tokenizer.json --model NAME
   --out WINDOW/ladder.jsonl`.
 
-## Pre-registered gate (written before the first window)
+## Window checks (G1-G5)
 
-- **Independent variable:** what serves on the cluster during the window. It is the LIL 2.65 bpw
-  core on prebuilt Flare v0.7.11, measured against the existing GLM T receipts.
-- **Frozen:**
-  - every value in `window.conf`: binary, core revision, publisher, argv, ports, limits;
-  - the speed-smoke arguments, which are those of the GLM T receipts: seed 20261115, the same prompt
-    builder, decode budget 200, 3 reps, prefill 8k/16k/32k/64k/128k, concurrency 1/2/4/8.
+G1 and G2 run at every start, G3 runs throughout, G4 runs on a manual `serve` (automatic starts skip the
+bench), and G5 is judged at restore. A pass is evidence, not adoption: adoption follows the speed gate or an
+owner decision.
 
-| Gate | Pass condition |
+| Check | Pass condition |
 |---|---|
-| G1 identity | both ranks run the pinned binary (exe sha256); rank 0 serves the core downloaded at revision `72eace01`; the argv equals `window.sh render` |
+| G1 identity | both ranks run the pinned binary (exe sha256), each rank's argv equals `window.sh render` for its own core path, the core is the one downloaded at the pinned revision, and `/v1/models` lists the served name |
 | G2 smoke | all required checks pass: model listed, `17*23 = 391`, a streamed answer with usage, a forced tool call with valid arguments. The reasoning check is recorded but does not gate |
-| G3 memory | no watchdog breach on either node (1 s samples): MemAvailable never under 4 GiB, never under 6 GiB for 2 samples in a row (window `lil-20261226T174641Z`; later starts use 5 and 7 GiB), swap growth at most 4 GiB, worker telemetry never missing for 15 s; the lows are recorded |
-| G4 speed smoke | the full matrix completes with zero request errors; every prefill is exact-length and cold (0 cached tokens) |
-| G5 restore | the candidate is confirmed gone on both nodes, both watchdogs and the dead-man timer are stopped, and no `restore-incomplete` marker exists (the original GLM T return was retired in Wave D) |
+| G3 memory | no watchdog breach on either node: available memory (MemAvailable as adjusted in Memory watchdog above) never under 5 GiB, never under 7 GiB for 2 samples in a row, swap growth at most 4 GiB, worker telemetry never older than 15 s; the lows are recorded |
+| G4 speed smoke | the full matrix completes with zero request errors; every prefill is exact-length and cold (0 cached tokens). A prefill longer than the server allows is recorded as skipped; `bench.py` finishes the matrix and exits non-zero, so `serve` fails while the candidate keeps serving. Other request failures stop the bench |
+| G5 restore | the candidate is confirmed gone on both nodes, both watchdogs and the dead-man timer are stopped, and no `restore-incomplete` marker exists (a marker kept after a successful retry records that the first pass failed) |
 
-Result: **PASS** only if G1–G5 all pass. Otherwise **FAIL**, with the first failing gate named.
+## History
 
-Informational only, never gating: comparison with the model card's figures (73.7 tok/s code decode
-at C=1, 158 tok/s at C=8, 7.45K tok/s cold prefill) and with GLM T. A PASS is evidence; it is
-not adoption.
-
-## Window 2: the memory reserve (pre-registered 2026-12-26, before the restart)
-
-Window 1 (`lil-20261226T174641Z`) used the model card's `--memory-limit -12G`. With 8 slots a rank
-loads 102.25 GiB, so Flare had 0.12 GiB left for KV: a pool of 109,184 tokens for the whole server
-(`max_model_len` 109,184). The 128K prefill then failed with HTTP 400. The window passed G1 and G2
-and was kept. Its bench receipt holds the C=1 prefill rows for 8K to 64K only.
-
-**Later finding (2026-12-26, after production).** The gap to the card's 2.32M KV tokens at `-12G`
-is mostly memory accounting. With an explicit reserve, Flare's KV budget is `MemAvailable` −
-reserve − about 1.13 GiB of later buffers (the 1 GiB Engram cache plus staging; both windows' plan
-lines reconcile to 1.13 GiB). This kit's `vm.min_free_kbytes` of 1 GiB (checked by `preflight` and
-the automatic start) contributes to the gap between free and available memory: at plan time MemFree
-was 14.62 GiB but MemAvailable only 13.25 GiB. The crash-kernel reserve is already 0 on both nodes, and the two
-nodes run identical firmware. The publisher's kernel settings are not published, so the exact
-headroom match with their `-12G` is not proven. On SparkModelBench (a newer protocol than the
-publisher's), this recipe comes within 3% of the card's code, eight-request and prefill figures
-(top-level README).
-
-- **Independent variable:** `--memory-limit -12G` → `-10G`. That is the zero-swap reserve measured
-  for the 1214 build with disk-backed Engram on GB10 (WARMIND 1214 DGX Spark guide). GLM T runs at
-  `-4G` on these nodes, but it has no Engram row cache.
-- **Frozen:** binary v0.7.11, core `72eace01` `gb10-tp2-cluster`, `--max-concurrency 8`, the
-  Engram settings (disk, 1 GiB row cache), ports, and everything else in `window.conf`.
-- **Gate:**
-  - the KV pool is at least 1,049,600 tokens, enough to hold all eight 128K prompts at once
-    (8 × (131,072 + 1), rounded up to 128-token pages);
-  - G1-G3, with the watchdogs at 5 and 7 GiB;
-  - swap-out stays flat on both nodes over the whole run (`pswpout` delta under 256 pages, and
-    `flare_swapped_requests` 0);
-  - G4: the full speed-smoke matrix, every length at every concurrency, with no rows skipped.
-    `bench.py` exits non-zero when any row was skipped.
-- **Rollback (historical, 2026-12-26; GLM T is retired, see the top of this file):** `MEMORY_LIMIT=-12G`
-  (window 1), or `window.sh restore` for GLM T.
-- **Order (historical):** `window.sh restore` closed window 1, returned GLM T and recorded G5 for window 1. Then
-  `serve` opens window 2: fence, download (from cache), start, identity, smoke, keep, bench.
+- **Window 1 (2026-12-26, LIL core, Flare v0.7.11, 8 slots).** The model card's `--memory-limit -12G` left
+  0.12 GiB for KV once a rank had loaded 102.25 GiB: a pool of 109,184 tokens, and the 128K prefill failed
+  with HTTP 400. Flare's KV budget is `MemAvailable` minus the reserve minus about 1.13 GiB of later buffers
+  (mostly the 1 GiB Engram cache), and this kit's `vm.min_free_kbytes` of 1 GiB widens the gap between free
+  and available memory (14.62 GiB free, 13.25 GiB available at plan time).
+- **Window 2 (2026-12-26).** `-12G` to `-10G`, the zero-swap reserve the WARMIND 1214 DGX Spark guide measured
+  for disk-backed Engram on GB10: 2.49M KV tokens, no Flare-swapped requests, host swap-out within its
+  baseline, lowest MemAvailable 8.7 GiB. Production from then on.
+- **Waves A to D (2026-12-27 to 12-30).** Recovery transaction, memory watchdog, client gate, bounded disk and
+  logs, the speed gate. Window 1b adopted the safety kit (ADOPT-OK). Window 2 of Wave D compared Flare v0.8.0
+  with v0.7.11: tool calling fixed, speed INCONCLUSIVE (prefill -1.04%, bounds -2.51% to +0.46% against a
+  -2% margin). The owner chose v0.8.0 after the first B block, outside the pre-registered rule.
+- **Wave E (2026-12-31).** The WARMIND v4.2 core with 16 slots: 100.45 GiB loaded per rank (96.6 GiB model allocation), 3,990,400 KV tokens, 265 tok/s
+  at 16 requests, DSML 20/20, the ladder to 512K, lowest MemAvailable 9.0 GiB. Adopted by owner decision
+  after a cell-by-cell smoke against the v0.8.0 LIL blocks.
 
 ## Abort and rollback
 
@@ -565,7 +539,8 @@ publisher's), this recipe comes within 3% of the card's code, eight-request and 
   (`kit/c2c1ffa13f5c`: v0.7.11, or `kit/4f20e9f9162b`: v0.8.0; both LIL `72eace01`, 8 slots), serve it and adopt it; or `disarm`, then run that
   kit's `window.sh arm` and `restore`. A core is resolved offline at automatic starts, so the rollback core
   must already be in `cores/` (the LIL core is). Removing `/home/nvidia/dsv41-flare` (about 192 GiB per node
-  for one assembled core, about 380 GiB with both the LIL and WARMIND cores) needs the owner's go.
+  for one assembled core; 288 GiB of `hf/` plus `cores/` per node was measured with both the LIL and WARMIND
+  cores, and a new download needs headroom on top) needs the owner's go.
 - **Head reboot during a window:** with production armed, the watchdog closes the stale window and
   starts the recipe again. During an experiment, the boot-time recovery brings the known-good arm back.
   Without production armed and outside an experiment, nothing starts at boot; run `window.sh restore`
@@ -577,7 +552,7 @@ publisher's), this recipe comes within 3% of the card's code, eight-request and 
   deadline, and the server exited. v0.8.0 (#1408, commit `b5b7df79`) renews that deadline while disk reads
   progress, up to a 600 s ceiling; a stall with no progress still ends at 120 s, and the tensor-parallel
   timeout stays 120 s. The v0.7.11 rollback arm keeps the old behaviour. The reporter used NFS; here the
-  tables are on local NVMe. After `keep`, an exit fails G4 and the health supervisor closes the window.
+  tables are on local NVMe. After `keep`, the health supervisor closes the window if a rank exits.
 - **Flare #1137:** a forced `tool_choice` combined with thinking (fixed in v0.8.0 by #1164; still present on
   the v0.7.11 rollback arm). Flare serves DeepSeek V4.1 with thinking on by default, so the required smoke
   checks send `reasoning_effort: none`.

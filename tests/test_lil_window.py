@@ -187,6 +187,23 @@ def test_memwatch_kill_rank_reports_failure(monkeypatch):
     assert memwatch.kill_rank("dsv41-lil-r0") is False
 
 
+def test_conf_pins_the_adopted_warmind_package_as_one_set():
+    # Production since 2026-12-31 (kit e2b25ebf566f). These values describe one package: changing any of
+    # them means reviewing the whole set, not a one-field edit (TODO M-8 L5).
+    c = conf()
+    assert {k: c[k] for k in ("REPO", "REVISION", "PUBLISHER_NS", "PUBLISHER_FILE", "PUBLISHER_JSON_SHA256",
+                              "PUBLISHER_KEY_FPR", "DEPLOYMENT", "MAX_CONCURRENCY")} == {
+        "REPO": "aliasocracy/WARMIND-1214-BVT33-PAIR8K-DUO-v4.0-Flare-GB10-TP2",
+        "REVISION": "1beb7a3de4228c8e2e61dc0ecb7de9a8e995e602",
+        "PUBLISHER_NS": "aliasocracy",
+        "PUBLISHER_FILE": "warmind-publisher.json",
+        "PUBLISHER_JSON_SHA256": "78dc80427820fb40d5f045e37978f06f386e7c6125fa48243be3d8566e096a89",
+        "PUBLISHER_KEY_FPR": "dc259b77079e483dca2e23214648330e383bfa25c159d0c57763b3189f4b52b2",
+        "DEPLOYMENT": "gb10-tp2-cluster",
+        "MAX_CONCURRENCY": "16",
+    }
+
+
 def test_conf_memory_and_supervisor_limits():
     c = conf()
     assert 5 <= float(c["KILL_MEMAVAIL_GIB"]) < float(c["ABORT_MEMAVAIL_GIB"])

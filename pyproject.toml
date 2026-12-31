@@ -1,7 +1,7 @@
 [project]
 name = "dsv41-trellismx-flare-kit"
 version = "0.1.0"
-description = "Serve DeepSeek-V4.1-Flash-1214 (LIL 2.65 bpw TrellisMX) on 2x DGX Spark (GB10) with Flare v0.8.0"
+description = "Serve DeepSeek-V4.1-Flash-1214 (WARMIND-1214 v4.2; LIL 2.65 bpw rollback) on 2x DGX Spark (GB10) with Flare v0.8.0"
 requires-python = ">=3.12"
 dependencies = []
 
