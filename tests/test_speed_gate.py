@@ -90,7 +90,11 @@ def receipt(path: Path, scale: dict, rng: random.Random, block_noise=0.003, rep_
         for conc in wide if rep < reps else ():  # decode-only batches above the matrix
             for task in TASKS:
                 row = decode_row(task, rep, conc, 20, 2.5, 20)
-                row["aggregate_tok_s"] = 150 * scale.get("aggregate", 1) * block["aggregate"] * (1 + rng.gauss(0, rep_noise))
+                for r in row["requests"]:
+                    r["completion_tokens"] = 512
+                rate = 150 * scale.get("aggregate", 1) * block["aggregate"] * (1 + rng.gauss(0, rep_noise))
+                row["wall_s"] = 512 * conc / rate
+                row["aggregate_tok_s"] = 512 * conc / row["wall_s"]  # as the bench derives it
                 rows.append(row)
     path.write_text("".join(json.dumps(r) + "\n" for r in rows))
     return str(path)
@@ -471,10 +475,35 @@ def test_wide_batches_must_match_between_blocks_and_be_complete(tmp_path):
     edit(blocks[1][1], lambda rows: [dict(r, manifest=dict(r["manifest"], wide_concurrency=[12])) if "manifest" in r
                                      else r for r in rows])
     assert "wide_concurrency" in why(gate.verdict(WIDE_SPEC, blocks))
-    assert "outside the matrix" in why(gate.verdict(gate.DEFAULT_SPEC, abba(tmp_path, wide=(8,))))
+    assert "above the matrix" in why(gate.verdict(gate.DEFAULT_SPEC, abba(tmp_path, wide=(8,))))
+    assert "above the matrix" in why(gate.verdict(gate.DEFAULT_SPEC, abba(tmp_path, wide=(3,))))
     with pytest.raises(ValueError, match="min_gain_pct"):
         gate.check_spec(dict(WIDE_SPEC, endpoints=dict(WIDE_SPEC["endpoints"], decode_c16=dict(
             WIDE_SPEC["endpoints"]["decode_c16"], min_gain_pct=0))))
+
+
+def test_a_wide_endpoint_needs_every_registered_size_and_shows_its_gain_when_it_cannot_judge(tmp_path):
+    spec = dict(WIDE_SPEC, endpoints=dict(WIDE_SPEC["endpoints"], decode_c16=dict(
+        WIDE_SPEC["endpoints"]["decode_c16"], concurrency=[12, 16])))
+    result = gate.verdict(spec, abba(tmp_path, {"aggregate": 1.5}, wide=(16,)))
+    e = result["endpoints"]["decode_c16"]
+    assert e["verdict"] == "INCONCLUSIVE" and "no batch of 12" in e["why"] and result["overall"] == "INCONCLUSIVE"
+    assert result["endpoints"]["decode"]["verdict"] == "PASS"  # the other endpoints are still judged
+    assert "gain > +15.0%" in gate.markdown(result)
+
+
+def test_an_aggregate_rate_that_the_tokens_and_wall_clock_do_not_give_is_not_scored(tmp_path):
+    blocks = abba(tmp_path, wide=(16,))
+    edit(blocks[1][1], lambda rows: [dict(r, aggregate_tok_s=r["aggregate_tok_s"] * 1.5) if r.get("concurrency") == 16
+                                     else r for r in rows])
+    e = gate.verdict(WIDE_SPEC, blocks)["endpoints"]["decode_c16"]
+    assert e["verdict"] == "INCONCLUSIVE" and "missing, partial" in e["why"]
+
+
+def test_concurrency_strata_follow_the_endpoint_sizes(tmp_path):
+    spec = dict(WIDE_SPEC, strata=dict(WIDE_SPEC.get("strata", {}), decode_c16=["concurrency"]))
+    result = gate.verdict(spec, abba(tmp_path, {"aggregate": 1.5}, wide=(16,)))
+    assert [k for k in result["strata"] if k.startswith("decode_c16:")] == ["decode_c16:C16"]
 
 
 def test_a_measured_effect_at_the_margin_never_passes(tmp_path):
@@ -669,7 +698,7 @@ def test_bench_wide_batches_are_decode_only_every_rep_and_scored_by_aggregate(tm
     assert not result["failed_cells"] and "effect_pct" in result["endpoints"]["decode_c16"], result["endpoints"]
 
 
-@pytest.mark.parametrize("wide", ["2", "0", "x", "3,3"])
+@pytest.mark.parametrize("wide", ["2", "0", "x", "3,3", "3,", ",3"])
 def test_bench_refuses_a_wide_batch_inside_the_matrix_or_not_a_size(tmp_path, monkeypatch, wide):
     with pytest.raises(SystemExit):
         run_bench(tmp_path, "http://127.0.0.1:9", "bad.jsonl", monkeypatch, "--wide-concurrency", wide)

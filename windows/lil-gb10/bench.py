@@ -187,13 +187,13 @@ def main():
     args = parser.parse_args()
     args.base = args.base.rstrip("/")
     try:
-        wide = [int(x) for x in args.wide_concurrency.split(",") if x]
+        wide = [int(x) for x in args.wide_concurrency.split(",")] if args.wide_concurrency else []
     except ValueError:
         parser.error("--wide-concurrency takes comma-separated batch sizes")
     if args.reps < 1 or args.decode_tokens < 2 or args.c1_reps < args.reps:
         parser.error("positive reps, --c1-reps at least --reps and decode budget >=2 required")
-    if len(set(wide)) != len(wide) or any(c < 1 or c in map(int, args.concurrency.split(",")) for c in wide):
-        parser.error("--wide-concurrency takes distinct positive batch sizes outside --concurrency")
+    if len(set(wide)) != len(wide) or any(c <= max(map(int, args.concurrency.split(","))) for c in wide):
+        parser.error("--wide-concurrency takes distinct batch sizes above every --concurrency")
     samplers = list(SAMPLERS) if args.sampler == "both" else [args.sampler]
     vocab = vocabulary(args.tokenizer)
     cap = server_cap(args.base, args.model)

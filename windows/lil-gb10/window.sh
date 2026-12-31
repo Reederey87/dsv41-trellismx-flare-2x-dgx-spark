@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Window controller for the LIL 2.65 bpw GB10 control core on Flare (2x DGX Spark, TP2; engine pinned in window.conf).
+# Window controller for the DeepSeek-V4.1-Flash-1214 GB10 core (WARMIND since 2026-12-31; LIL 2.65 bpw before) on Flare (2x DGX Spark, TP2; engine pinned in window.conf).
 # Runs on the head (spark1) as nvidia, from a staged copy of the kit (never from a checkout).
 #
 # Commands:
@@ -1115,7 +1115,8 @@ cmd_watchdog() {  # timer-driven and short; it never stops serving itself (only 
 store_node() {  # runs on each node: the shared store's manifest, one line per item
     set -euo pipefail
     local f v d list
-    for f in trust.toml config.toml "$PUBLISHER_FILE"; do  # every probe is its own checked assignment
+    # This kit's publisher profile and every other one in the tree, so a missing rollback profile shows too.
+    for f in trust.toml config.toml $( { echo "$PUBLISHER_FILE"; cd "$R" && compgen -G '*-publisher.json'; } | sort -u); do
         if [[ -e $R/$f ]]; then v=$(sha256sum "$R/$f"); printf '%s %s\n' "$f" "${v%% *}"; else printf '%s absent\n' "$f"; fi
     done
     # Every directory, file and link under cores/ and hf/ by name, type, size and time (no content hashing:

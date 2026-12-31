@@ -543,6 +543,16 @@ def test_store_manifest_sees_a_new_core_file_and_a_trust_change(tmp_path):
 
 
 @LINUX
+def test_store_manifest_hashes_every_publisher_profile_and_sees_one_go(tmp_path):
+    body = ('mkdir -p "$R/cores" "$R/hf"; echo a > "$R/lil-publisher.json"; echo b > "$R/warmind-publisher.json"; '
+            'peer_fn() { local_fn "$@"; }; store_manifest > "$R/one"; rm "$R/lil-publisher.json"; store_manifest > "$R/two"')
+    assert bash(tmp_path, body, PUBLISHER_FILE="warmind-publisher.json").returncode == 0
+    one, two = ((tmp_path / n).read_text() for n in ("one", "two"))
+    assert "head lil-publisher.json " in one and "head warmind-publisher.json " in one
+    assert "lil-publisher.json" not in two and one.count("warmind-publisher.json") == 2  # head and worker
+
+
+@LINUX
 def test_store_manifest_fails_instead_of_printing_a_partial_manifest(tmp_path):
     r = bash(tmp_path, 'mkdir -p "$R/hf"; peer_fn() { local_fn "$@"; }; store_manifest')  # no cores/
     assert r.returncode != 0

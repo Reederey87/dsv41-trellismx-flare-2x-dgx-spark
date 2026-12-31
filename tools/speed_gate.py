@@ -214,9 +214,12 @@ def decode_sample(record: dict, requests: list, concurrency: int) -> dict:
     rates = [r.get("decode_tok_s") for r in requests]
     spans = [r.get("decode_span_s") for r in requests]
     delta = (counters(record) if whole else None) or {}
-    aggregate = record.get("aggregate_tok_s")
+    tokens, wall = [r.get("completion_tokens") for r in requests], record.get("wall_s")
+    aggregate = record.get("aggregate_tok_s")  # trusted only when it is what the tokens and the wall clock say
+    honest = (whole and positive(aggregate) and positive(wall) and all(count(t) and t > 0 for t in tokens)
+              and math.isclose(aggregate, sum(tokens) / wall, rel_tol=1e-9))
     return {"rates": rates if whole and all(positive(v) for v in rates) else None,
-            "aggregate": aggregate if whole and positive(aggregate) else None,
+            "aggregate": aggregate if honest else None,
             "span": sum(spans) if whole and all(positive(v) for v in spans) else None,
             **{k: delta.get(k) for k in ("accepted", "drafts", "rounds")}}
 
@@ -355,8 +358,8 @@ def design_problem(spec: dict, blocks: list[tuple[str, str]], read: list[dict]) 
                  for c in m["concurrency"] for r in range(c1_reps if c == 1 else m["reps"])}
     wide = m.get("wide_concurrency", [])  # absent in receipts that ran no wide batch
     if not isinstance(wide, list) or len(set(map(str, wide))) != len(wide) \
-            or any(type(c) is not int or c < 1 or c in m["concurrency"] for c in wide):
-        return "the manifest's wide_concurrency is not a list of batch sizes outside the matrix"
+            or any(type(c) is not int or c <= max(m["concurrency"]) for c in wide):
+        return "the manifest's wide_concurrency is not a list of distinct batch sizes above the matrix"
     expected |= {("decode", f"decode|{t}|{s}|C{c}", r) for t in m["tasks"] for s in m["top_p"] for c in wide
                  for r in range(m["reps"])}
     for b in read:
@@ -400,8 +403,6 @@ def endpoint_verdict(spec, name, cells, pair_index, scale=None):
     result = {"effect_pct": pct(point), "lower_pct": pct(lo), "upper_pct": pct(hi), "margin_pct": endpoint["margin_pct"],
               "half_width_pct": round(100 * half, 2), "session_noise_ratio": round(ratio, 2),
               "per_pair_pct": [pct(d) for d in per_pair], "cells": len(cells[0])}
-    if "min_gain_pct" in endpoint:
-        result["min_gain_pct"] = endpoint["min_gain_pct"]
     if ratio > spec["session_noise_max_ratio"]:
         result["verdict"] = "INCONCLUSIVE"
         result["why"] = (f"the pairs disagree {ratio:.1f}x more than the registered noise allows "
@@ -442,7 +443,8 @@ def strata_of(spec: dict, name: str, manifest: dict) -> dict:
         if by == "task":
             out.update({f"{name}:{t}": (lambda c, t=t: f"|{t}|" in c) for t in manifest.get("tasks", [])})
         elif by == "concurrency":
-            out.update({f"{name}:C{k}": (lambda c, k=k: c.endswith(f"|C{k}")) for k in manifest.get("concurrency", [])})
+            sizes = spec["endpoints"][name].get("concurrency") or manifest.get("concurrency", [])
+            out.update({f"{name}:C{k}": (lambda c, k=k: c.endswith(f"|C{k}")) for k in sizes})
     return out
 
 
@@ -457,8 +459,12 @@ def verdict(spec: dict, blocks: list[tuple[str, str]], inject: dict | None = Non
     for name, endpoint in spec["endpoints"].items():
         # testing only: scale arm B's score of this endpoint
         scale = [1 + (inject or {}).get(name, 0) if arm == "B" else 1 for arm, _ in blocks]
-        if problem:
-            endpoints[name] = {"verdict": "INCONCLUSIVE", "why": problem}
+        m = read[0]["manifest"]  # an endpoint's registered sizes must all have been measured
+        sizes = m.get("concurrency", []) + (m.get("wide_concurrency", []) if SCORES[endpoint["score"]] == "decode" else [])
+        missing = [c for c in endpoint.get("concurrency", []) if c not in sizes]
+        if problem or missing:
+            endpoints[name] = {"verdict": "INCONCLUSIVE",
+                               "why": problem or f"the bench measured no batch of {missing[0]} for this endpoint"}
         else:
             cells = [endpoint_cells(spec, name, b) for b in read]
             endpoints[name] = endpoint_verdict(spec, name, cells, pairs, scale)
@@ -467,6 +473,8 @@ def verdict(spec: dict, blocks: list[tuple[str, str]], inject: dict | None = Non
                 if sub[0]:
                     strata[label] = effect_only(spec, name, sub, pairs, scale)
         endpoints[name]["gated"] = endpoint["gated"]
+        if "min_gain_pct" in endpoint:
+            endpoints[name]["min_gain_pct"] = endpoint["min_gain_pct"]
     gated = [e["verdict"] for e in endpoints.values() if e["gated"]]
     overall = ("REVERT" if "REGRESSION" in gated else "ADOPT-OK" if all(v == "PASS" for v in gated) else "INCONCLUSIVE")
     return {"spec_sha256": spec_digest(spec), "blocks": [f"{a}={Path(p).name}" for a, p in blocks], "overall": overall,
@@ -483,7 +491,8 @@ def markdown(result: dict) -> str:
     for name, e in list(result["endpoints"].items()) + list(result["strata"].items()):
         gated = "yes" if e.get("gated") else "no"
         if "effect_pct" not in e:
-            lines.append(f"| {name} | {gated} | {e['verdict']} | | | | {e.get('why', '')} |")
+            gain = f"gain > +{e['min_gain_pct']}%" if "min_gain_pct" in e else ""
+            lines.append(f"| {name} | {gated} | {e['verdict']} | | | {gain} | {e.get('why', '')} |")
             continue
         bounds = f"[{e['lower_pct']}%, {e['upper_pct']}%]" if "lower_pct" in e else "not calibrated"
         margin = f"-{e['margin_pct']}%" if "margin_pct" in e else ""

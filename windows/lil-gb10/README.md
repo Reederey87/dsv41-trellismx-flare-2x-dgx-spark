@@ -25,7 +25,7 @@ start it.
 | Engine | official `flare-linux-arm64.tgz` from tag v0.8.0 (commit `73a95ac8`; v0.7.11, commit `bf94837e`, before TODO P2-0); archive and extracted executable sha256 pinned in `window.conf` |
 | Core | downloaded per rank with `flare download --rank N --tensor-parallel 2` at the pinned revision; each rank serves the cache entry its own download printed, with `--prestaged --tensor-parallel 2 --deployment gb10-tp2-cluster` (Flare's mode for independently acquired rank-local cores) |
 | Trust | publisher profile pinned by sha256; signing key pinned by fingerprint; private `trust.toml` and `config.toml` under the runtime tree (`~/.config/flare` is never read or written) |
-| Serving | rank 0 on the head, rank 1 on the worker, each given its own core path, loopback port 8002, rendezvous on the fabric at port 29810, `--memory-limit -10G` (window 2; the model card's `-12G` in window 1) `--kv-cache-limit memory --embedding-table-storage disk --embedding-table-cache-size 1GiB` (model card settings), plus `--max-concurrency 8` (this kit's tested value; the publisher's benchmark server had 16) |
+| Serving | rank 0 on the head, rank 1 on the worker, each given its own core path, loopback port 8002, rendezvous on the fabric at port 29810, `--memory-limit -10G` (window 2; the model card's `-12G` in window 1) `--kv-cache-limit memory --embedding-table-storage disk --embedding-table-cache-size 1GiB` (model card settings), plus `--max-concurrency 16` (WARMIND, the publisher's benchmark server; the LIL rollback kit keeps 8) |
 | Units | every candidate unit is transient (`dsv41-lil-*`); rank and watchdog units have lifetime cap `RANK_MAX_S` (now `infinity`, see serve), downloads `DOWNLOAD_TIMEOUT_S`; each rank is bound (`BindsTo=`) to its own node's memory watchdog. The persistent units are the production watchdog timer and service on the head (`window.sh arm`) and, during an experiment, the recovery timer and service (`window.sh experiment begin`) |
 
 ## Procedure
@@ -148,7 +148,8 @@ first check at once.
   never a bare disarm. It keeps a way back to the known-good arm armed for the whole experiment.
 - **Upgrading the kit:** stage the new kit and run its `window.sh arm`. That re-pins the units and
   waits for a running check of the old kit. Then run `window.sh restore`; the watchdog starts the new
-  kit at its next check, within about two minutes.
+  kit at its next check, within about two minutes. A kit that pins a new core revision must download it
+  first (a manual `DSV41_ONLINE=1` serve inside an experiment): automatic starts resolve offline only.
 
 - **Every start checks the node facts.** The fence of every start (`serve`, `fence`, and
   `serve --auto`) runs the same both-node check as the watchdog and refuses before it opens a window:
@@ -372,8 +373,9 @@ lost worker telemetry.
   shared by every kit. Outside an experiment, `install` is allowed only to the kit the production watchdog
   unit runs, or to any kit on a fresh cluster or after `window.sh disarm`; a timer merely stopped for the night,
   or a state that cannot be read, refuses. `window.sh store` prints a manifest on both nodes: the three
-  files' digests, and the name, type, size and time of every entry under `cores/` and `hf/` (no content
-  hashes: 192 GiB). `window.sh store check FILE` compares it with an earlier one. `window.sh probe`, with
+  files' digests (every `*-publisher.json` profile in the tree, so a kit also sees another kit's profile go),
+  and the name, type, size and time of every entry under `cores/` and `hf/` (no content
+  hashes: about 192 GiB per core). Compare manifests made by the same kit. `window.sh store check FILE` compares it with an earlier one. `window.sh probe`, with
   serving stopped, resolves both ranks' cores offline with this kit's binary and fails if the store
   changed. A binary window snapshots the store before it starts and checks it after every leg and after
   the recovery.
@@ -421,8 +423,8 @@ lost worker telemetry.
   **Noise** is registered in the spec with its degrees of freedom: the block-to-block standard deviation of a
   score between restarts of the same recipe. prefill 1.1% (3 df; window 1 measured 0.48%); decode 0.6%,
   acceptance 1.3% and step 1.2% (7 df, pooled over five receipts of 12-26/27 and the four blocks of window 1);
-  decode_c1 1.4%, a projection from 6-9 batch-1 sequences per block to 48. None of these is a calibration of the
-  six-task bench yet: the first window run with it calibrates it. A calibration changes the registered noise only
+  decode_c1 1.4%, a projection from 6-9 batch-1 sequences per block to 48. Window 1b calibrated the six-task
+  bench against them (below). A calibration changes the registered noise only
   by a rule written before its blocks run. Window 1b's rule kept, per endpoint, the larger of the six-task value
   (four blocks, 3 degrees of freedom) and the current one, each with its own degrees of freedom; every six-task
   value came out smaller, so the values above stand. Because the interval also pools this session's spread, the
@@ -556,9 +558,14 @@ publisher's), this recipe comes within 3% of the card's code, eight-request and 
   (deadline, memory watchdog, supervisor, failed step) retries the restore. Only a manual
   `window.sh restore` does, or, with production armed, the watchdog's close (at most
   `AUTO_CLOSE_RETRIES` times per window, counted under the lock). This check runs under the lock.
-- Rollback is the restore, or during an experiment the recovery (above). Removing
-  `/home/nvidia/dsv41-flare` (about 192 GiB per node: the assembled core; `hf/` holds only metadata) is a
-  separate step that needs the owner's go.
+- Rollback depends on whether the candidate was adopted. **Before adoption** (inside an experiment):
+  `window.sh experiment end`, or the recovery (above), brings back the recorded known-good kit. **After
+  adoption** the adopted kit is the one the watchdog starts, so a bare `window.sh restore` only stops it until
+  the next check starts it again. To go back to the LIL core, open a new experiment with a prepared LIL kit
+  (`kit/c2c1ffa13f5c`: v0.7.11, or `kit/4f20e9f9162b`: v0.8.0; both LIL `72eace01`, 8 slots), serve it and adopt it; or `disarm`, then run that
+  kit's `window.sh arm` and `restore`. A core is resolved offline at automatic starts, so the rollback core
+  must already be in `cores/` (the LIL core is). Removing `/home/nvidia/dsv41-flare` (about 192 GiB per node
+  for one assembled core, about 380 GiB with both the LIL and WARMIND cores) needs the owner's go.
 - **Head reboot during a window:** with production armed, the watchdog closes the stale window and
   starts the recipe again. During an experiment, the boot-time recovery brings the known-good arm back.
   Without production armed and outside an experiment, nothing starts at boot; run `window.sh restore`
