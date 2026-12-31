@@ -142,8 +142,8 @@ def check_spec(spec: dict) -> None:
             raise ValueError(f"{name}: the spec must register the block-to-block noise (noise_pct, noise_df >= 1)")
         if endpoint.get("score") not in SCORES:
             raise ValueError(f"{name}: score must be one of {sorted(SCORES)}")
-        if "min_gain_pct" in endpoint and not (positive(endpoint["min_gain_pct"]) and endpoint["min_gain_pct"] < 100):
-            raise ValueError(f"{name}: min_gain_pct must be a positive percentage under 100")
+        if "min_gain_pct" in endpoint and not positive(endpoint["min_gain_pct"]):
+            raise ValueError(f"{name}: min_gain_pct must be a positive percentage")
         only = endpoint.get("concurrency")
         if only is not None and (not isinstance(only, list) or not only or any(type(c) is not int for c in only)):
             raise ValueError(f"{name}: concurrency must be a non-empty list of integers")
@@ -353,8 +353,9 @@ def design_problem(spec: dict, blocks: list[tuple[str, str]], read: list[dict]) 
         return "the manifest's c1_reps is not a count of at least reps"
     expected |= {("decode", f"decode|{t}|{s}|C{c}", r) for t in m["tasks"] for s in m["top_p"]
                  for c in m["concurrency"] for r in range(c1_reps if c == 1 else m["reps"])}
-    wide = m.get("wide_concurrency") or []
-    if not isinstance(wide, list) or any(type(c) is not int or c < 1 or c in m["concurrency"] for c in wide):
+    wide = m.get("wide_concurrency", [])  # absent in receipts that ran no wide batch
+    if not isinstance(wide, list) or len(set(map(str, wide))) != len(wide) \
+            or any(type(c) is not int or c < 1 or c in m["concurrency"] for c in wide):
         return "the manifest's wide_concurrency is not a list of batch sizes outside the matrix"
     expected |= {("decode", f"decode|{t}|{s}|C{c}", r) for t in m["tasks"] for s in m["top_p"] for c in wide
                  for r in range(m["reps"])}
@@ -399,6 +400,8 @@ def endpoint_verdict(spec, name, cells, pair_index, scale=None):
     result = {"effect_pct": pct(point), "lower_pct": pct(lo), "upper_pct": pct(hi), "margin_pct": endpoint["margin_pct"],
               "half_width_pct": round(100 * half, 2), "session_noise_ratio": round(ratio, 2),
               "per_pair_pct": [pct(d) for d in per_pair], "cells": len(cells[0])}
+    if "min_gain_pct" in endpoint:
+        result["min_gain_pct"] = endpoint["min_gain_pct"]
     if ratio > spec["session_noise_max_ratio"]:
         result["verdict"] = "INCONCLUSIVE"
         result["why"] = (f"the pairs disagree {ratio:.1f}x more than the registered noise allows "
@@ -406,7 +409,6 @@ def endpoint_verdict(spec, name, cells, pair_index, scale=None):
     elif hi < math.log(1 - margin):
         result["verdict"] = "REGRESSION"
     elif "min_gain_pct" in endpoint:
-        result["min_gain_pct"] = endpoint["min_gain_pct"]
         if math.log(1 + endpoint["min_gain_pct"] / 100) < lo:
             result["verdict"] = "PASS"
         else:

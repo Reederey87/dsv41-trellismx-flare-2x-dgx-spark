@@ -386,7 +386,10 @@ lost worker telemetry.
   uses the older receipts' top_p 0.95 instead, and `--sampler both` runs each decode cell with both. Those two
   options and `--warmup basic|full` are the only ones `window.sh bench` passes on; the target, matrix, output
   and window label are the kit's. A full warm-up runs every prefill shape and speculative batch size once
-  first. Each receipt names its window and the start of the server it measured (boot id and process start),
+  first. `BENCH_WIDE` (16) adds decode-only batches above the matrix, every rep (`--wide-concurrency`): they
+  measure total throughput past the slot cap and appear only in a gate spec that names them, through the
+  `aggregate` score (completion tokens per wall second) and an optional `min_gain_pct` (the lower bound must
+  clear that gain); the matrix endpoints never score them. Each receipt names its window and the start of the server it measured (boot id and process start),
   so two receipts of one server can never count as two restarts. Each cell records the head's and the
   worker's GPU clocks, temperature, power (GPU rail only: nvidia-smi does not see the CPU, memory, network
   card or power supply, so energy claims need a wall meter), throttle reasons and MemAvailable; the requests

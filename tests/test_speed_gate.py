@@ -460,7 +460,7 @@ def test_a_wide_batch_must_clear_its_registered_gain(tmp_path, gain, verdict, ov
     assert e["verdict"] == verdict and result["overall"] == overall, e
     assert result["endpoints"]["decode"]["verdict"] == "PASS"
     assert result["endpoints"]["decode"]["cells"] == len(TASKS) * len(CONCURRENCY)  # the wide cells stay out
-    assert e["cells"] == len(TASKS) and ("gain > +15.0%" in gate.markdown(result)) == (verdict != "REGRESSION")
+    assert e["cells"] == len(TASKS) and "gain > +15.0%" in gate.markdown(result)
 
 
 def test_wide_batches_must_match_between_blocks_and_be_complete(tmp_path):
@@ -669,7 +669,7 @@ def test_bench_wide_batches_are_decode_only_every_rep_and_scored_by_aggregate(tm
     assert not result["failed_cells"] and "effect_pct" in result["endpoints"]["decode_c16"], result["endpoints"]
 
 
-@pytest.mark.parametrize("wide", ["2", "0", "x"])
+@pytest.mark.parametrize("wide", ["2", "0", "x", "3,3"])
 def test_bench_refuses_a_wide_batch_inside_the_matrix_or_not_a_size(tmp_path, monkeypatch, wide):
     with pytest.raises(SystemExit):
         run_bench(tmp_path, "http://127.0.0.1:9", "bad.jsonl", monkeypatch, "--wide-concurrency", wide)

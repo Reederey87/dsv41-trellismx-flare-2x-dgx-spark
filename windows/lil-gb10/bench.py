@@ -192,8 +192,8 @@ def main():
         parser.error("--wide-concurrency takes comma-separated batch sizes")
     if args.reps < 1 or args.decode_tokens < 2 or args.c1_reps < args.reps:
         parser.error("positive reps, --c1-reps at least --reps and decode budget >=2 required")
-    if any(c < 1 or c in map(int, args.concurrency.split(",")) for c in wide):
-        parser.error("--wide-concurrency takes positive batch sizes outside --concurrency")
+    if len(set(wide)) != len(wide) or any(c < 1 or c in map(int, args.concurrency.split(",")) for c in wide):
+        parser.error("--wide-concurrency takes distinct positive batch sizes outside --concurrency")
     samplers = list(SAMPLERS) if args.sampler == "both" else [args.sampler]
     vocab = vocabulary(args.tokenizer)
     cap = server_cap(args.base, args.model)
@@ -206,7 +206,7 @@ def main():
                 "reps": args.reps, "c1_reps": args.c1_reps, "decode_budget": args.decode_tokens,
                 "lengths": [int(x) for x in args.lengths.split(",")],
                 "concurrency": [int(x) for x in args.concurrency.split(",")],
-                "wide_concurrency": wide,
+                **({"wide_concurrency": wide} if wide else {}),  # absent when unused: older receipts match
                 "foreign_requests_definition": "flare_http_requests_total delta minus the requests the cell sent",
                 "decode_rate_definition": "completion_tokens / (stream_end - first_output); includes first burst",
                 "p99_itl_definition": "p99 gap between non-empty SSE chunks (a chunk may carry several tokens)",
