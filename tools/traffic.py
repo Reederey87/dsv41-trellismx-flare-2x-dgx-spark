@@ -54,10 +54,13 @@ def window_totals(folder: Path) -> dict[str, float]:
         start, used = metric_sum(raw, "process_start_time_seconds"), metric_sum(raw, "process_cpu_seconds_total")
         if start is None or used is None:
             raise ValueError(f"{copy.name} does not say which server start it belongs to")
-        samples.append((start, used, copy.name, totals(raw)))
+        now = totals(raw)
+        samples.append((start, used, now["requests"], copy.name, now))
     result = before = dict.fromkeys(totals(""), 0.0)
     begin = server = None
-    for start, _, name, now in sorted(samples, key=lambda sample: sample[:3]):
+    for start, _, _, name, now in sorted(samples, key=lambda sample: sample[:4]):
+        if begin and start != server:
+            raise ValueError(f"the server restarted during the bench that began at {begin}")
         if begin is None:
             result = {k: v + now[k] - (before[k] if start == server else 0.0) for k, v in result.items()}
         before, server = now, start

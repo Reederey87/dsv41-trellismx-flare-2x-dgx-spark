@@ -176,6 +176,9 @@ def test_traffic_counts_every_server_start_of_a_window(tmp_path, monkeypatch, ca
     assert capsys.readouterr().out.splitlines()[-1].startswith("| lil-w | 90 | 200K | 95.0% |")
     (folder / "metrics-last.prom").write_text(prom(45))  # an older last scrape of the same server adds nothing
     assert traffic.main() == 0 and "| lil-w | 20 |" in capsys.readouterr().out
+    (folder / "metrics" / "20270102T000009Z-bench-begin.prom.gz").write_bytes(gzip.compress(prom(60).encode()))
+    (folder / "metrics" / "20270102T000010Z-bench-end.prom.gz").write_bytes(gzip.compress(prom(5, start=2000).encode()))
+    assert traffic.main() == 1 and "restarted during the bench" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("marks", [[("bench-begin", 10)], [("bench-end", 10)], [("bench-begin", 1), ("bench-begin", 2)]])

@@ -154,7 +154,6 @@ def main():
         with urllib.request.urlopen(request, timeout=60) as response:
             return json.load(response)
 
-    signal.alarm(LIMIT_S)
     raw = scrape()
     pool, started = metric_sum(raw, "flare_total_kv_tokens"), metric_sum(raw, "process_start_time_seconds")
     if not pool or not started:
@@ -201,7 +200,7 @@ def main():
                             break
                     wait([future], timeout=3 * min(args.scale, 1))
                     if future.done():
-                        future.result()  # raises what went wrong, before the cold prompt is sent
+                        checked(future.result())  # raises what went wrong, before the cold prompt is sent
                     other = send(cold, 1)
                     row = checked(future.result())
                 times, began, ended = row.pop("token_times_ns"), other["ingress_ns"], other.pop("token_times_ns")[0]
@@ -253,4 +252,5 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.alarm(LIMIT_S)
     main()
