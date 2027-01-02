@@ -74,12 +74,12 @@ def test_the_supervisor_stops_a_dead_server_before_it_scrapes(tmp_path):
     r = bash(tmp_path, SUP + CURL + f"cmd_supervise {LABEL}", RANK_DOWN="2")
     log = calls(tmp_path)
     assert r.returncode == 0 and log[-1].startswith("abort candidate-down")
-    assert sum(c.startswith("curl") for c in log) == 1  # the first round only
+    assert not any(c.startswith("curl") for c in log)  # no scrape while anything is down
 
 
 @pytest.mark.parametrize(("reason", "scraped"), [
     ("manual", True), ("night", True), ("experiment-begin", True),
-    ("abort-deadline", False), ("watchdog-orphaned-restore", False)])
+    ("abort-deadline", False), ("watchdog-orphaned-restore", False), ("fence-marker-failed", False)])
 def test_only_a_planned_stop_waits_for_a_last_scrape(tmp_path, reason, scraped):
     body = STATE + ('save_metrics() { call "save $*"; }; stop_candidate() { call stopped; }; ingress_close() { :; }; '
                     'release_cache() { :; }; unit_state() { echo inactive; }; systemctl() { :; }; experiment_failed() { :; }; ')
@@ -97,6 +97,32 @@ def test_a_bench_is_marked_by_a_scrape_on_each_side(tmp_path):
         assert r.returncode == 0, r.stderr
         log = [c.replace(str(tmp_path), "") for c in calls(tmp_path) if c.startswith(("save", "python"))][-3:]
         assert log == ["save bench-begin", f"python /fakekit/{script}", "save bench-end"]
+
+
+def test_a_bench_that_cannot_be_marked_does_not_start(tmp_path):
+    body = GATE + 'KIT=$R/fakekit; mkdir -p "$KIT"; save_metrics() { return 1; }; /usr/bin/python3() { call ran; }; '
+    r = bash(tmp_path, body + "cmd_sessions")
+    assert r.returncode == 1 and "no metrics at the start" in r.stderr and "ran" not in calls(tmp_path)
+
+
+def test_a_manual_scrape_cannot_look_like_a_bench(tmp_path):
+    r = bash(tmp_path, STATE + "cmd_metrics bench-end")
+    assert r.returncode == 1 and not copies(tmp_path)
+
+
+def test_scrapes_take_turns_and_the_supervisor_skips_its_own(tmp_path):
+    busy = 'flock() { call "flock $*"; return 1; }; '
+    r = bash(tmp_path, STATE + busy + "save_metrics || echo skipped; save_metrics stop || echo failed")
+    assert r.stdout.split() == ["skipped", "failed"] and "metrics-last.prom" not in {p.name for p in (tmp_path / "windows" / LABEL).iterdir()}
+    assert [c for c in calls(tmp_path) if c.startswith(("flock", "curl"))] == ["flock -n 7", "flock -w 3 7"]
+
+
+def test_a_copy_holds_its_own_scrape_even_when_another_one_lands_first(tmp_path):
+    other = 'gzip() { echo other > "$STATE/metrics-last.prom"; command gzip "$@"; }; '
+    r = bash(tmp_path, STATE + other + "save_metrics bench-end")
+    assert r.returncode == 0, r.stderr
+    copy = next((tmp_path / "windows" / LABEL / "metrics").glob("*.gz"))
+    assert gzip.decompress(copy.read_bytes()) == b"flare_uptime_seconds 1\n"
 
 
 def test_sessions_refuses_an_open_gate(tmp_path):
@@ -140,6 +166,13 @@ def test_traffic_takes_the_benches_out(tmp_path, monkeypatch, capsys):
     assert load(ROOT / "tools" / "traffic.py").main() == 0
     line = capsys.readouterr().out.splitlines()[-1]
     assert line.startswith("| lil-w | 60 | 200K | 95.0% | 2000 | 1.50 s | 30.0 s (93.8%) | 3.60 | 90.0% |")
+
+
+def test_traffic_counts_every_server_start_of_a_window(tmp_path, monkeypatch, capsys):
+    folder = window(tmp_path, ("bench-begin", 10), ("bench-end", 40), ("stop", 50), last=20)  # 10 + 10 + 20
+    monkeypatch.setattr(sys, "argv", ["traffic.py", str(folder)])
+    assert load(ROOT / "tools" / "traffic.py").main() == 0
+    assert capsys.readouterr().out.splitlines()[-1].startswith("| lil-w | 40 | 200K | 95.0% |")
 
 
 @pytest.mark.parametrize("marks", [[("bench-begin", 10)], [("bench-end", 10)], [("bench-begin", 1), ("bench-begin", 2)]])
@@ -197,7 +230,7 @@ class CacheServer:
                     fake.cache.clear()
                     return self.reply(b'{"reset": true}')
                 prompt, cached, clock = fake.answer(body)
-                n = min(body["max_tokens"], 6)
+                n = 60 if body["max_tokens"] > 1000 else min(body["max_tokens"], 6)  # a live stream outlives a cold prompt
                 chunks = [{"choices": [{"index": 0, "delta": {"content": "x"}}], "performance": {"ingress_ns": clock}}]
                 chunks += [{"choices": [{"index": 0, "delta": {}, "token_ids": [7],
                                          "token_timestamps_ns": [clock + (i // 2 + 1) * 50_000_000]}]} for i in range(n)]
@@ -229,7 +262,7 @@ def run_sessions(tmp_path, monkeypatch, name, pool=5000, *extra):
 
 def test_sessions_measures_reuse_and_loses_old_sessions_once_they_no_longer_fit(tmp_path, monkeypatch):
     fake, rows, _ = run_sessions(tmp_path, monkeypatch, "a", 24000)
-    assert fake.reset == 1 and rows[-1]["kind"] == "end"
+    assert fake.reset == 3 and rows[-1]["kind"] == "end"
     rows = rows[1:]  # without the manifest
     warm = [r for r in rows if r["kind"] == "warm"]
     assert [r["turn"] for r in warm] == [0, 1, 2, 3, 4, 5] * 3
@@ -258,7 +291,8 @@ def test_sessions_sends_the_same_prompts_every_run_with_a_fresh_salt(tmp_path, m
 def test_pauses_count_rounds_and_only_the_gaps_inside_the_cold_prompt():
     sessions = load(WINDOW / "sessions.py")
     ms = 1_000_000
-    times = [0, 0, 50 * ms, 50 * ms, 100 * ms, 600 * ms, 650 * ms]  # one long gap, while the cold prompt is read
+    # Flare stamps every token on its own, so the tokens of one round are microseconds apart.
+    times = [0, 900, 50 * ms, 50 * ms + 2000, 100 * ms, 600 * ms, 650 * ms]  # one long gap, while the cold prompt is read
     assert sessions.pauses(times)["max_ms"] == 500 and sessions.pauses(times)["rounds"] == 4
     assert sessions.pauses(times, end=100 * ms)["max_ms"] == 50
     assert sessions.pauses(times, 120 * ms, 590 * ms) == {"rounds": 1, "p50_ms": 500, "p99_ms": 500, "max_ms": 500}
@@ -276,3 +310,8 @@ def test_session_compare_shows_the_change_next_to_the_spread(tmp_path, monkeypat
     files[0].write_text("\n".join(files[0].read_text().splitlines()[:-1]))
     with pytest.raises(ValueError, match="did not finish"):
         compare.main([f"A1={files[0]}"])
+    with pytest.raises(ValueError, match="different settings"):
+        compare.main([f"A1={files[1]}", f"B1={run_sessions(tmp_path, monkeypatch, 'b2', 5000, '--parts', 'warm')[2]}"])
+    files[1].write_text(files[1].read_text().replace('"covered": true', '"covered": false'))
+    with pytest.raises(ValueError, match="did not last"):
+        compare.main([f"A1={files[1]}"])

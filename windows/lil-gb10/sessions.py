@@ -6,14 +6,14 @@ prompts of about 100 tokens with no reuse, so it cannot judge a change to the pr
   warm    sessions of 32K, 128K and 195K tokens: one cold turn, then five warm turns (4K new tokens each), decoded
           at concurrency 1. Time to first token, reused tokens and decode speed on a long prompt.
   stall   a live stream on a 32K session while a cold 128K prompt arrives: the pauses the stream sees.
-  fill    sessions of about 128K (three turns each) until the cache holds 60, 100 and 140% of the size the server
-          reports. At each level some earlier sessions return with one short turn: how much was still there.
+  fill    sessions of about 128K (three turns each) until their prompts add up to 60, 100 and 140% of the cache size the
+          server reports. At each level some earlier sessions return with one short turn: how much was still there.
 
 Every reply in the history is fixed text, never the model's own, so the prompts are the same in every run and every
 arm (vLLM's and speedbench's multi-turn benches do the same). Each session has a fresh cache_salt, so nothing is
 served from an earlier run, a disk store included; --salt fixes it for a restore test. The text is ordinary
-English built from a fixed word list. The cache is emptied first (POST /v1/cache/reset), so run it with the client
-gate closed (window.sh sessions does). It collects evidence; it does not decide anything.
+English built from a fixed word list. The cache is emptied before each part (POST /v1/cache/reset), so run it with the
+client gate closed (window.sh sessions does). It collects evidence; it does not decide anything.
 """
 import argparse
 import itertools
@@ -32,9 +32,11 @@ from spec_metrics import metric_sum
 
 CHARS_PER_TOKEN = 4.6  # measured on this text with the pinned tokenizer; sizes are targets, usage is what is reported
 NEW_TOKENS = 4096       # one tool result
+DECODE_TOKENS = 384     # of each warm turn
 DEPTHS = {"32k": 32768, "128k": 131072, "195k": 195000}
 FILL_LEVELS = (0.6, 1.0, 1.4)
 RETURNS = {0.6: 3, 1.0: 3, 1.4: 8}  # sessions that come back at each level
+ROUND_NS = 1_000_000    # Flare stamps each token on its own: stamps closer than 1 ms belong to one round (rounds take 30+ ms)
 HIT = 0.9               # a returning session counts as kept when this share of its earlier prompt was reused
 COUNTERS = ("flare_snapshot_evictions_total", "flare_cache_reused_tokens_total", "flare_cache_lookup_tokens_total",
             "flare_requests_failed_total", "flare_host_cache_restores_total", "flare_host_cache_reused_tokens_total",
@@ -94,8 +96,9 @@ class Session:
 
 
 def pauses(times_ns, start=None, end=None):
-    """Gaps between rounds in ms (tokens of one round share a timestamp), for gaps that end inside [start, end]."""
-    moments = sorted(set(times_ns))
+    """Gaps between rounds in ms, for the gaps that touch [start, end]; a round is timed by its first token."""
+    times = sorted(times_ns)
+    moments = times[:1] + [b for a, b in itertools.pairwise(times) if b - a > ROUND_NS]
     gaps = [(b - a) / 1e6 for a, b in itertools.pairwise(moments)
             if (start is None or b > start) and (end is None or a < end)]
     if not gaps:
@@ -114,7 +117,6 @@ def main():
     parser.add_argument("--salt", help="fixed cache salt (a restore test); default: a fresh one per run")
     parser.add_argument("--parts", default="warm,stall,fill")
     parser.add_argument("--reps", type=int, default=2, help="sessions per size (warm) and repeats (stall)")
-    parser.add_argument("--decode-tokens", type=int, default=384)
     parser.add_argument("--scale", type=float, default=1.0, help="scale every prompt size (tests)")
     parser.add_argument("--worker")
     parser.add_argument("--window")
@@ -137,8 +139,21 @@ def main():
         return max(8, int(tokens * args.scale))
 
     def send(session, max_tokens):
-        return stream(args.base, "/v1/chat/completions", session.body(args.model, max_tokens))
+        return checked(stream(args.base, "/v1/chat/completions", session.body(args.model, max_tokens)))
 
+    def checked(row):
+        if not row.get("prompt_tokens") or not row.get("token_times_ns") or not row.get("ingress_ns"):
+            raise SystemExit("an answer without its token count or the server's token times")
+        return row
+
+    def empty_cache():
+        if server_start(args.server_pid) != started_as:
+            raise SystemExit("the server restarted during the bench")  # never empty another server's cache
+        request = urllib.request.Request(args.base + "/v1/cache/reset", b"{}", {"Content-Type": "application/json"})
+        with urllib.request.urlopen(request, timeout=60) as response:
+            return json.load(response)
+
+    started_as = server_start(args.server_pid)
     pool = metric_sum(scrape(), "flare_total_kv_tokens")
     if not pool:
         raise SystemExit("the server does not report flare_total_kv_tokens")
@@ -150,13 +165,10 @@ def main():
             print(json.dumps({k: v for k, v in row.items() if k != "context"}), flush=True)
 
         emit({"manifest": {"schema": 1, "bench": "sessions", "seed": args.seed, "model": args.model, "parts": parts,
-                           "reps": args.reps, "decode_tokens": args.decode_tokens, "scale": args.scale,
+                           "reps": args.reps, "decode_tokens": DECODE_TOKENS, "scale": args.scale,
                            "fixed_salt": args.salt is not None, "pool_tokens": pool,
                            "window": args.window or args.out.resolve().parent.name,
-                           "server_start": server_start(args.server_pid)}})
-        request = urllib.request.Request(args.base + "/v1/cache/reset", b"{}", {"Content-Type": "application/json"})
-        with urllib.request.urlopen(request, timeout=60) as response:
-            emit({"kind": "reset", **json.load(response)})
+                           "server_start": started_as}})
         first = scrape()
 
         def warm():
@@ -168,7 +180,7 @@ def main():
                     emit({"kind": "warm", "depth": label, "rep": rep, "turn": 0, **row})
                     for turn in range(1, 6):
                         session.next_turn(size(NEW_TOKENS))
-                        row = send(session, args.decode_tokens)
+                        row = send(session, DECODE_TOKENS)
                         row["pauses"] = pauses(row.pop("token_times_ns"))
                         emit({"kind": "warm", "depth": label, "rep": rep, "turn": turn, **row})
 
@@ -185,16 +197,15 @@ def main():
                     while not started.wait(0.1):  # a stream that fails before its first token must not hang the bench
                         if future.done():
                             break
+                    if future.done():
+                        future.result()  # raises what went wrong
                     time.sleep(3 * min(args.scale, 1))
                     other = send(cold, 1)
-                    row = future.result()
-                times, began = row.pop("token_times_ns", []), other.get("ingress_ns")
-                ended = (other.pop("token_times_ns", None) or [None])[0]
-                overlap = began is not None and ended is not None and bool(times) and times[-1] > began
-                emit({"kind": "stall", "rep": rep, "live": row, "cold": other,
-                      "before": pauses(times, end=began) if overlap else None,
-                      "during": pauses(times, began, ended) if overlap else None,
-                      "covered": overlap and times[-1] >= ended})  # the stream outlived the cold prompt
+                    row = checked(future.result())
+                times, began, ended = row.pop("token_times_ns"), other["ingress_ns"], other.pop("token_times_ns")[0]
+                covered = times[0] < began and times[-1] >= ended  # the stream ran before and outlived the cold prompt
+                emit({"kind": "stall", "rep": rep, "live": row, "cold": other, "covered": covered,
+                      "before": pauses([t for t in times if t <= began]), "during": pauses(times, began, ended)})
 
         def fill():
             sent, sessions, returned = 0, [], set()
@@ -220,7 +231,7 @@ def main():
                     returned.add(i)
                     sessions[i].next_turn(size(64), SHORT_ASK)
                     row = send(sessions[i], 1)
-                    row.pop("token_times_ns", None)
+                    row.pop("token_times_ns")
                     emit({"kind": "return", "level": level, "session": sessions[i].name, "age": len(sessions) - 1 - i,
                           "reused": row["cached_tokens"] / row["prompt_tokens"],
                           "kept": row["cached_tokens"] >= HIT * sessions[i].tokens, **row})
@@ -230,13 +241,13 @@ def main():
 
         for part in parts:
             context = {"head": node_context(), **({"worker": node_context(args.worker)} if args.worker else {})}
-            emit({"kind": "context", "part": part, "context": context})
+            emit({"kind": "context", "part": part, "cache_reset": empty_cache(), "context": context})
             {"warm": warm, "stall": stall, "fill": fill}[part]()
         last = counters(scrape())
         start = counters(first)
-        emit({"kind": "end", "counters": {k: None if None in (start[k], last[k]) else last[k] - start[k] for k in COUNTERS}})
         if last["flare_requests_failed_total"] != start["flare_requests_failed_total"]:
-            raise SystemExit("the server counted failed requests during the bench")
+            raise SystemExit("the server counted failed requests during the bench")  # no end row: the receipt does not count
+        emit({"kind": "end", "counters": {k: None if None in (start[k], last[k]) else last[k] - start[k] for k in COUNTERS}})
 
 
 if __name__ == "__main__":

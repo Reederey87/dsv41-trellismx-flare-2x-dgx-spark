@@ -2,9 +2,10 @@
 
   uv run tools/traffic.py WINDOW_FOLDER... | FILE.prom...
 
-Counters start at zero with the server, so the last scrape of a window folder is that window's total. Benches are
-taken out: everything between a bench-begin and the next bench-end copy in metrics/. A bench with no end copy cannot
-be taken out, so its window is skipped with a note. A plain .prom file is read as it is.
+A window folder holds a copy of the counters every 5 minutes, and the last scrape. The traffic is the sum of the steps from
+one to the next, so a restart (the counters fall back to zero) is handled. Steps between a bench-begin and the next
+bench-end copy are left out. A bench with no end copy cannot be taken out, so its window is skipped with a note.
+A plain .prom file is read as it is.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from spec_metrics import LABEL_PAIR, SAMPLE, metric_sum
 SUMS = {"requests": "flare_request_prompt_tokens_count", "prompt": "flare_request_prompt_tokens_sum",
         "output": "flare_request_generated_tokens_sum", "looked_up": "flare_cache_lookup_tokens_total",
         "reused": "flare_cache_reused_tokens_total", "ttft_s": "flare_time_to_first_token_seconds_sum",
-        "queue_s": "flare_request_queue_seconds_sum", "decode_s": "flare_request_decode_seconds_sum",
+        "decode_s": "flare_request_decode_seconds_sum",
         "e2e_s": "flare_request_e2e_seconds_sum", "accepted": "flare_accepted_draft_tokens_total",
         "drafts": "flare_draft_request_rounds_total", "rounds": "flare_speculative_rounds_total",
         "evictions": "flare_snapshot_evictions_total", "restored": "flare_host_cache_reused_tokens_total",
@@ -45,21 +46,24 @@ def window_totals(folder: Path) -> dict[str, float]:
     last = folder / "metrics-last.prom"
     if not last.is_file():
         raise ValueError("no metrics-last.prom")
-    result = totals(read(last))
+    result = before = dict.fromkeys(totals(""), 0.0)
     begin = None
-    for copy in sorted((folder / "metrics").glob("*-bench-*.prom.gz")):
-        if "-bench-begin" in copy.name:
+    for copy in [*sorted((folder / "metrics").glob("*.prom.gz")), last]:
+        now = totals(read(copy))
+        if begin is None:
+            zero = any(now[k] < before[k] for k in now)  # another server start: everything it counted is new
+            result = {k: v + now[k] - (0.0 if zero else before[k]) for k, v in result.items()}
+        before = now
+        if copy.name.endswith("-bench-begin.prom.gz"):
             if begin:
-                raise ValueError(f"the bench that began at {begin.name[:16]} has no end copy")
-            begin = copy
-        elif begin:
-            before, after = totals(read(begin)), totals(read(copy))
-            result = {k: v - (after[k] - before[k]) for k, v in result.items()}
+                raise ValueError(f"the bench that began at {begin} has no end copy")
+            begin = copy.name[:16]
+        elif copy.name.endswith("-bench-end.prom.gz"):
+            if not begin:
+                raise ValueError(f"{copy.name} has no begin copy")
             begin = None
-        else:
-            raise ValueError(f"{copy.name} has no begin copy")
     if begin:
-        raise ValueError(f"the bench that began at {begin.name[:16]} has no end copy")
+        raise ValueError(f"the bench that began at {begin} has no end copy")
     return result
 
 
