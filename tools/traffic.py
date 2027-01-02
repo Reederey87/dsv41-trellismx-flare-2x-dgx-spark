@@ -2,16 +2,17 @@
 
   uv run tools/traffic.py WINDOW_FOLDER... | FILE.prom...
 
-A window folder holds a copy of the counters every 5 minutes, and the last scrape. The traffic is the sum of the steps from
-one to the next, so a restart (the counters fall back to zero) is handled. Steps between a bench-begin and the next
-bench-end copy are left out. A bench with no end copy cannot be taken out, so its window is skipped with a note.
-A plain .prom file is read as it is.
+A window folder holds a copy of the counters every 5 minutes, and the last scrape. They are ordered by the server's own start
+time and processor time, and the traffic is the sum of the steps from one to the next; each server start counts from zero.
+Steps between a bench-begin and the next bench-end copy are left out. A bench with no end copy cannot be taken out, so its
+window is skipped with a note. A plain .prom file is read as it is.
 """
 
 from __future__ import annotations
 
 import argparse
 import gzip
+import re
 import sys
 from pathlib import Path
 
@@ -26,6 +27,7 @@ SUMS = {"requests": "flare_request_prompt_tokens_count", "prompt": "flare_reques
         "drafts": "flare_draft_request_rounds_total", "rounds": "flare_speculative_rounds_total",
         "evictions": "flare_snapshot_evictions_total", "restored": "flare_host_cache_reused_tokens_total",
         "failed": "flare_requests_failed_total"}
+BENCH = re.compile(r"\d{8}T\d{6}Z-bench-(begin|end)\.prom\.gz")
 
 
 def read(path: Path) -> str:
@@ -46,21 +48,27 @@ def window_totals(folder: Path) -> dict[str, float]:
     last = folder / "metrics-last.prom"
     if not last.is_file():
         raise ValueError("no metrics-last.prom")
+    samples = []
+    for copy in [*(folder / "metrics").glob("*.prom.gz"), last]:
+        raw = read(copy)
+        start, used = metric_sum(raw, "process_start_time_seconds"), metric_sum(raw, "process_cpu_seconds_total")
+        if start is None or used is None:
+            raise ValueError(f"{copy.name} does not say which server start it belongs to")
+        samples.append((start, used, copy.name, totals(raw)))
     result = before = dict.fromkeys(totals(""), 0.0)
-    begin = None
-    for copy in [*sorted((folder / "metrics").glob("*.prom.gz")), last]:
-        now = totals(read(copy))
+    begin = server = None
+    for start, _, name, now in sorted(samples, key=lambda sample: sample[:3]):
         if begin is None:
-            zero = any(now[k] < before[k] for k in now)  # another server start: everything it counted is new
-            result = {k: v + now[k] - (0.0 if zero else before[k]) for k, v in result.items()}
-        before = now
-        if copy.name.endswith("-bench-begin.prom.gz"):
+            result = {k: v + now[k] - (before[k] if start == server else 0.0) for k, v in result.items()}
+        before, server = now, start
+        mark = BENCH.fullmatch(name)
+        if mark and mark[1] == "begin":
             if begin:
                 raise ValueError(f"the bench that began at {begin} has no end copy")
-            begin = copy.name[:16]
-        elif copy.name.endswith("-bench-end.prom.gz"):
+            begin = name[:16]
+        elif mark:
             if not begin:
-                raise ValueError(f"{copy.name} has no begin copy")
+                raise ValueError(f"{name} has no begin copy")
             begin = None
     if begin:
         raise ValueError(f"the bench that began at {begin} has no end copy")

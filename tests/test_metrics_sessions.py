@@ -106,7 +106,7 @@ def test_a_bench_that_cannot_be_marked_does_not_start(tmp_path):
 
 
 def test_a_manual_scrape_cannot_look_like_a_bench(tmp_path):
-    r = bash(tmp_path, STATE + "cmd_metrics bench-end")
+    r = bash(tmp_path, STATE + "cmd_metrics restart-bench-end")
     assert r.returncode == 1 and not copies(tmp_path)
 
 
@@ -114,7 +114,7 @@ def test_scrapes_take_turns_and_the_supervisor_skips_its_own(tmp_path):
     busy = 'flock() { call "flock $*"; return 1; }; '
     r = bash(tmp_path, STATE + busy + "save_metrics || echo skipped; save_metrics stop || echo failed")
     assert r.stdout.split() == ["skipped", "failed"] and "metrics-last.prom" not in {p.name for p in (tmp_path / "windows" / LABEL).iterdir()}
-    assert [c for c in calls(tmp_path) if c.startswith(("flock", "curl"))] == ["flock -n 7", "flock -w 3 7"]
+    assert [c for c in calls(tmp_path) if c.startswith(("flock", "curl"))] == ["flock -n 5", "flock -w 3 5"]
 
 
 def test_a_copy_holds_its_own_scrape_even_when_another_one_lands_first(tmp_path):
@@ -141,8 +141,8 @@ def test_the_start_lines_keep_the_cache_plan_and_the_rails_only(tmp_path):
 
 # --- tools/traffic.py -----------------------------------------------------------------------------------
 
-def prom(requests, batch1=90, batch2=10):
-    return (f"flare_request_prompt_tokens_count {requests}\nflare_request_prompt_tokens_sum {requests * 200000}\n"
+def prom(requests, batch1=90, batch2=10, start=1000):
+    return (f"process_start_time_seconds {start}\nprocess_cpu_seconds_total {requests}\nflare_request_prompt_tokens_count {requests}\nflare_request_prompt_tokens_sum {requests * 200000}\n"
             f"flare_request_generated_tokens_sum {requests * 2000}\nflare_cache_lookup_tokens_total {requests * 200000}\n"
             f"flare_cache_reused_tokens_total {requests * 190000}\nflare_time_to_first_token_seconds_sum {requests * 1.5}\n"
             f"flare_request_decode_seconds_sum {requests * 30}\nflare_request_e2e_seconds_sum {requests * 32}\n"
@@ -151,10 +151,10 @@ def prom(requests, batch1=90, batch2=10):
             f'flare_speculative_rounds_total{{batch="2",width="8"}} {requests * batch2}\n')
 
 
-def window(tmp_path, *marks, last=100):
+def window(tmp_path, *marks, last=100, last_start=1000):
     folder = tmp_path / "lil-w"
     (folder / "metrics").mkdir(parents=True)
-    (folder / "metrics-last.prom").write_text(prom(last))
+    (folder / "metrics-last.prom").write_text(prom(last, start=last_start))
     for i, (tag, n) in enumerate(marks):
         (folder / "metrics" / f"20270102T00000{i}Z-{tag}.prom.gz").write_bytes(gzip.compress(prom(n).encode()))
     return folder
@@ -169,10 +169,13 @@ def test_traffic_takes_the_benches_out(tmp_path, monkeypatch, capsys):
 
 
 def test_traffic_counts_every_server_start_of_a_window(tmp_path, monkeypatch, capsys):
-    folder = window(tmp_path, ("bench-begin", 10), ("bench-end", 40), ("stop", 50), last=20)  # 10 + 10 + 20
+    traffic = load(ROOT / "tools" / "traffic.py")
+    folder = window(tmp_path, ("bench-begin", 10), ("bench-end", 40), ("stop", 50), last=70, last_start=2000)
     monkeypatch.setattr(sys, "argv", ["traffic.py", str(folder)])
-    assert load(ROOT / "tools" / "traffic.py").main() == 0
-    assert capsys.readouterr().out.splitlines()[-1].startswith("| lil-w | 40 | 200K | 95.0% |")
+    assert traffic.main() == 0  # 10 + 10 + 70: the second server counted more than the first, and still starts from zero
+    assert capsys.readouterr().out.splitlines()[-1].startswith("| lil-w | 90 | 200K | 95.0% |")
+    (folder / "metrics-last.prom").write_text(prom(45))  # an older last scrape of the same server adds nothing
+    assert traffic.main() == 0 and "| lil-w | 20 |" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize("marks", [[("bench-begin", 10)], [("bench-end", 10)], [("bench-begin", 1), ("bench-begin", 2)]])
@@ -190,7 +193,7 @@ class CacheServer:
 
     def __init__(self, pool):
         self.pool, self.cache, self.bodies, self.reset, self.clock, self.evicted = pool, {}, [], 0, 0, 0
-        self.lock = threading.Lock()
+        self.lock, self.start = threading.Lock(), 1000
 
     def answer(self, body):
         with self.lock:
@@ -220,7 +223,7 @@ class CacheServer:
                 self.wfile.write(data)
 
             def do_GET(self):
-                self.reply((f"flare_total_kv_tokens {fake.pool}\nflare_snapshot_evictions_total {fake.evicted}\n"
+                self.reply((f"process_start_time_seconds {fake.start}\nflare_total_kv_tokens {fake.pool}\nflare_snapshot_evictions_total {fake.evicted}\n"
                             "flare_requests_failed_total 0\n").encode(), "text/plain")
 
             def do_POST(self):
@@ -286,6 +289,19 @@ def test_sessions_sends_the_same_prompts_every_run_with_a_fresh_salt(tmp_path, m
     assert not {b["cache_salt"] for b in one.bodies} & {b["cache_salt"] for b in two.bodies}
     fixed = [run_sessions(tmp_path, monkeypatch, n, 5000, "--parts", "warm", "--salt", "s")[0] for n in ("c", "d")]
     assert [b["cache_salt"] for b in fixed[0].bodies] == [b["cache_salt"] for b in fixed[1].bodies]
+
+
+def test_sessions_never_empties_the_cache_of_another_server(tmp_path, monkeypatch):
+    plain = CacheServer.answer
+
+    def restarts(self, body):
+        self.start = 2000
+        return plain(self, body)
+    monkeypatch.setattr(CacheServer, "answer", restarts)
+    with pytest.raises(SystemExit, match="restarted"):
+        run_sessions(tmp_path, monkeypatch, "a", 5000, "--parts", "warm,fill")
+    rows = [json.loads(line) for line in (tmp_path / "a.jsonl").read_text().splitlines()]
+    assert not any(r.get("part") == "fill" for r in rows)
 
 
 def test_pauses_count_rounds_and_only_the_gaps_inside_the_cold_prompt():

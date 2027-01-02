@@ -19,12 +19,12 @@ import argparse
 import itertools
 import json
 import random
+import signal
 import statistics
 import threading
-import time
 import urllib.request
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
 from bench import digest, node_context, server_start, stream
@@ -32,6 +32,7 @@ from spec_metrics import metric_sum
 
 CHARS_PER_TOKEN = 4.6  # measured on this text with the pinned tokenizer; sizes are targets, usage is what is reported
 NEW_TOKENS = 4096       # one tool result
+LIMIT_S = 5400          # the whole bench takes about 25 minutes; a stream that never ends must not hold the gate closed
 DECODE_TOKENS = 384     # of each warm turn
 DEPTHS = {"32k": 32768, "128k": 131072, "195k": 195000}
 FILL_LEVELS = (0.6, 1.0, 1.4)
@@ -142,21 +143,22 @@ def main():
         return checked(stream(args.base, "/v1/chat/completions", session.body(args.model, max_tokens)))
 
     def checked(row):
-        if not row.get("prompt_tokens") or not row.get("token_times_ns") or not row.get("ingress_ns"):
-            raise SystemExit("an answer without its token count or the server's token times")
+        if not row["prompt_tokens"] or not row.get("ingress_ns") or len(row.get("token_times_ns", [])) != row["completion_tokens"]:
+            raise SystemExit("an answer without its prompt size, arrival time or a time for every token")
         return row
 
     def empty_cache():
-        if server_start(args.server_pid) != started_as:
+        if metric_sum(scrape(), "process_start_time_seconds") != started:
             raise SystemExit("the server restarted during the bench")  # never empty another server's cache
         request = urllib.request.Request(args.base + "/v1/cache/reset", b"{}", {"Content-Type": "application/json"})
         with urllib.request.urlopen(request, timeout=60) as response:
             return json.load(response)
 
-    started_as = server_start(args.server_pid)
-    pool = metric_sum(scrape(), "flare_total_kv_tokens")
-    if not pool:
-        raise SystemExit("the server does not report flare_total_kv_tokens")
+    signal.alarm(LIMIT_S)
+    raw = scrape()
+    pool, started = metric_sum(raw, "flare_total_kv_tokens"), metric_sum(raw, "process_start_time_seconds")
+    if not pool or not started:
+        raise SystemExit("the server does not report flare_total_kv_tokens and process_start_time_seconds")
     args.out.parent.mkdir(parents=True, exist_ok=True)
     with args.out.open("x") as output:
         def emit(row):
@@ -168,7 +170,7 @@ def main():
                            "reps": args.reps, "decode_tokens": DECODE_TOKENS, "scale": args.scale,
                            "fixed_salt": args.salt is not None, "pool_tokens": pool,
                            "window": args.window or args.out.resolve().parent.name,
-                           "server_start": started_as}})
+                           "server_start": server_start(args.server_pid)}})
         first = scrape()
 
         def warm():
@@ -197,9 +199,9 @@ def main():
                     while not started.wait(0.1):  # a stream that fails before its first token must not hang the bench
                         if future.done():
                             break
+                    wait([future], timeout=3 * min(args.scale, 1))
                     if future.done():
-                        future.result()  # raises what went wrong
-                    time.sleep(3 * min(args.scale, 1))
+                        future.result()  # raises what went wrong, before the cold prompt is sent
                     other = send(cold, 1)
                     row = checked(future.result())
                 times, began, ended = row.pop("token_times_ns"), other["ingress_ns"], other.pop("token_times_ns")[0]

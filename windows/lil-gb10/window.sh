@@ -592,12 +592,12 @@ run_bench() {  # OUT SCRIPT ARGS...: SCRIPT with the arguments every bench takes
 save_metrics() {  # [TAG]: the server's counters, which a stop would lose (TODO P0-9); never a health signal
     # metrics-last.prom is the newest complete scrape. A compressed copy goes to metrics/ every METRICS_KEEP_S,
     # and at once with a TAG (bench-begin, bench-end, stop). Bounded in time, and every failure is harmless.
-    # One scrape at a time (fd 7): the numbers of two cannot be swapped, and an older one never lands on a newer one.
+    # One scrape at a time (fd 5): the numbers of two cannot be swapped, and an older one never lands on a newer one.
     # The supervisor's own scrape skips its turn rather than wait.
     local tag=${1:-} last now rc=0 tmp="$STATE/.metrics.$$"
-    { exec 7>"$STATE/.metrics-lock"; } 2>/dev/null || return 1
-    if [[ -n $tag ]]; then flock -w 3 7 || rc=1; else flock -n 7 || rc=1; fi
-    (( rc == 0 )) || { exec 7>&-; return 1; }
+    { exec 5>"$STATE/.metrics-lock"; } 2>/dev/null || return 1
+    if [[ -n $tag ]]; then flock -w 3 5 || rc=1; else flock -n 5 || rc=1; fi
+    (( rc == 0 )) || { exec 5>&-; return 1; }
     now=$(date +%s)
     last=$(stat -c %Y "$STATE/metrics/.last" 2>/dev/null) || last=0
     curl -fsS -m "$METRICS_TIMEOUT_S" "http://127.0.0.1:$API_PORT/metrics" > "$tmp" 2>/dev/null || rc=1
@@ -608,13 +608,13 @@ save_metrics() {  # [TAG]: the server's counters, which a stop would lose (TODO 
     fi
     if (( rc == 0 )); then mv "$tmp" "$STATE/metrics-last.prom" || rc=1; fi
     rm -f "$tmp" "$tmp.gz"
-    exec 7>&-
+    exec 5>&-
     return "$rc"
 }
 
 cmd_metrics() {  # [TAG]
     (( $# <= 1 )) || die "metrics takes one tag"
-    [[ ${1:-} =~ ^[a-z0-9-]*$ && ${1:-} != bench-* ]] || die "metrics takes a tag of letters, digits and dashes, not bench-*"
+    [[ ${1:-} =~ ^[a-z0-9]*$ ]] || die "metrics takes a tag of letters and digits"
     need_window
     save_metrics "${1:-manual}" || die "no metrics saved (is the server up?)"
 }
@@ -790,7 +790,7 @@ cmd_supervise() {  # LABEL; once keeping starts, stops the candidate when it is 
         [[ -e $LABEL_FILE ]] || break
         if ! cur=$(cat "$LABEL_FILE" 2>/dev/null); then sleep "$SUPERVISE_EVERY_S"; continue; fi
         [[ $cur == "$label" ]] || break
-        why=""; h=""
+        why=""; h=""; s=""
         if [[ -e $STATE/aborting ]]; then
             # A restore owns the window. If nobody holds the lock for 3 checks and no restore failed
             # on record, that restore died part-way: run one. A recorded failure waits for a person.
@@ -833,8 +833,9 @@ cmd_supervise() {  # LABEL; once keeping starts, stops the candidate when it is 
             /bin/bash "$SELF" abort "candidate-down" "$label" || log "SUPERVISE: restore did not complete; a person must look"
             exit 0  # never loop on a failed restore
         fi
-        # Only after a round in which everything was healthy, so it cannot delay a safety stop; never a health signal.
-        if [[ $h == ok ]] && (( rank_fails + health_fails == 0 )); then save_metrics || true; fi
+        # Only after a round in which everything was seen healthy, so it cannot delay a stop that is under way; at most
+        # METRICS_TIMEOUT_S, and never a health signal.
+        if [[ $h == ok && $s == "active active" ]] && (( rank_fails + health_fails + keep_fails == 0 )); then save_metrics || true; fi
         sleep "$SUPERVISE_EVERY_S"
     done
     log "health supervisor: window $label is closed; exiting"
