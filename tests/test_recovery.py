@@ -783,7 +783,7 @@ systemctl() {  # the gate units are active while state/gate exists
     esac
 }
 systemd-run() { call systemd-run "$@"; [[ $* != *dsv41-ingress* ]] || { touch "$R/state/gate"; echo l > "$R/state/listening"; }; }
-curl() { [[ $* == *:8012/health* && -e $R/state/gate && -z ${GATE_BROKEN:-} ]] && echo '{"status":"ok"}'; }
+curl() { [[ $* != */metrics ]] || return 0; [[ $* == *:8012/health* && -e $R/state/gate && -z ${GATE_BROKEN:-} ]] && echo '{"status":"ok"}'; }
 flock() { call flock "$@"; [[ -z ${BENCH_HELD:-} || ( $* != "-n 6" && $* != "-n 8" ) ]]; }  # the bench lock is held
 """
 
