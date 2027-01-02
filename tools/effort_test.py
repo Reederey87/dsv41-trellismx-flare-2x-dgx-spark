@@ -21,6 +21,7 @@ import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -190,12 +191,12 @@ def prepare(task: str, where: Path, kit: Path, commit: str, exercises: Path) -> 
 
 
 def judge(task: str, where: Path, kit: Path, commit: str, exercises: Path) -> tuple[bool, str]:
-    """Run the hidden tests on a copy of the result, without the network and with no writes outside that copy. Links and pytest
-    settings made by the agent are left out, so they cannot decide the verdict."""
+    """Run the hidden tests on a copy of the result, without the internet and with no writes outside that copy. Links and pytest
+    settings in the agent's folder are left out, so they cannot decide the verdict."""
     copy = where.with_name("judge").resolve()
 
     def left_out(folder, names):
-        made = {"conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg"}
+        made = {"conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"}
         return {n for n in names if n in {".git", "tests", ".tmp"} | made or (Path(folder) / n).is_symlink()}
     shutil.copytree(where, copy, ignore=left_out)
     if task in EXERCISES:
@@ -224,6 +225,7 @@ def judge(task: str, where: Path, kit: Path, commit: str, exercises: Path) -> tu
         return False, "the hidden tests ran into their time limit"
     finally:
         kill_group(process)
+        process.wait()
     return process.returncode == 0, (output.strip().splitlines() or ["no output"])[-1]
 
 
@@ -240,7 +242,7 @@ def check_judge(task: str, base: Path, kit: Path, commit: str, exercises: Path) 
             solution = json.loads((exercises / task / ".meta/config.json").read_text())["files"]["solution"][0]
             shutil.copy(exercises / task / ".meta/example.py", where / solution)
         verdicts.append(judge(task, where, kit, commit, exercises))
-    return "" if [v[0] for v in verdicts] == [False, True] else f"{task}: start {verdicts[0]}, right code {verdicts[1]}"
+    return "" if [v[0] for v in verdicts] == [False, True] and " failed" in verdicts[0][1] else f"{task}: start {verdicts[0]}, right code {verdicts[1]}"
 
 
 def kill_group(process: subprocess.Popen) -> None:
@@ -357,8 +359,11 @@ def main() -> int:
         return 0
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
-    with ThreadPoolExecutor(args.parallel) as pool:  # the features have no model answer to check with
-        wrong = list(filter(None, pool.map(lambda t: check_judge(t, args.out / "judge-check", args.kit, args.kit_commit, args.exercises),
+    if (args.out / "runs.jsonl").exists():
+        raise SystemExit(f"{args.out} already holds a test")
+    # the features have no model answer to check with; the temporary folder is gone before an agent could read the answers in it
+    with tempfile.TemporaryDirectory() as base, ThreadPoolExecutor(args.parallel) as pool:
+        wrong = list(filter(None, pool.map(lambda t: check_judge(t, Path(base).resolve(), args.kit, args.kit_commit, args.exercises),
                                            [t for t in args.tasks if t not in FEATURES])))
     if wrong:
         raise SystemExit("the judge is wrong, nothing was run:\n" + "\n".join(wrong))
