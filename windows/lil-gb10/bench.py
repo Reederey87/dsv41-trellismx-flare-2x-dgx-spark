@@ -67,7 +67,9 @@ def prompt_ids(vocab, length, identity):
     return rng.choices(vocab, k=length)
 
 
-def stream(base, route, body):
+def stream(base, route, body, on_first=None):
+    """One streamed request, timed. With return_token_ids and return_token_timestamps in the body the row also carries
+    the server's own clock: when it took the request, every token's time, and the decode rate between tokens."""
     request = urllib.request.Request(base + route, json.dumps(body).encode(), {"Content-Type": "application/json"})
     start = time.perf_counter()
     first = None
@@ -76,6 +78,8 @@ def stream(base, route, body):
     arrivals = []
     done = False
     finish = None
+    times = []
+    ingress = None
     with urllib.request.urlopen(request, timeout=1800) as response:
         for raw in response:
             line = raw.decode().strip()
@@ -90,14 +94,18 @@ def stream(base, route, body):
                 raise ValueError(str(chunk["error"]))
             if chunk.get("usage"):
                 usage = chunk["usage"]
+            ingress = (chunk.get("performance") or {}).get("ingress_ns", ingress)
             for choice in chunk.get("choices", []):
                 finish = choice.get("finish_reason") or finish
+                times.extend(choice.get("token_timestamps_ns") or [])
                 delta = choice.get("delta") or {}
                 piece = choice.get("text") or delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning")
                 if piece:
                     arrivals.append(time.perf_counter())
                     if first is None:
                         first = arrivals[-1]
+                        if on_first:
+                            on_first()
                     text.append(piece)
     end = time.perf_counter()
     if not done or first is None or not usage or not usage.get("completion_tokens"):
@@ -107,7 +115,12 @@ def stream(base, route, body):
         raise ValueError("cached-token observation missing or invalid")
     span = end - first
     gaps = sorted((b - a) * 1000 for a, b in itertools.pairwise(arrivals))
-    return {"prompt_tokens": usage["prompt_tokens"], "cached_tokens": cached,
+    exact = {}
+    if body.get("return_token_timestamps"):
+        exact = {"ingress_ns": ingress, "token_times_ns": times,
+                 "server_tok_s": (len(times) - 1) / (times[-1] - times[0]) * 1e9 if len(times) > 1 and times[-1] > times[0]
+                 else None}
+    return {**exact, "prompt_tokens": usage["prompt_tokens"], "cached_tokens": cached,
             "completion_tokens": usage["completion_tokens"], "ttft_s": first - start,
             "p99_itl_ms": gaps[(99 * len(gaps) - 1) // 100] if gaps else None,
             "elapsed_s": end - start, "decode_span_s": span,

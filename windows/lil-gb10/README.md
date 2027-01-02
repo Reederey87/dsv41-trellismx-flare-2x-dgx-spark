@@ -476,6 +476,31 @@ lost worker telemetry.
   `/usr/bin/python3 KIT/ladder.py --base http://127.0.0.1:8002 --tokenizer KIT/tokenizer.json --model NAME
   --out WINDOW/ladder.jsonl`.
 
+## Session bench (TODO P0-8)
+
+`window.sh sessions` (an open window, the client gate closed) runs `sessions.py` for about 25 minutes. Real requests carry
+200-300K prompt tokens with 97% of them reused; the matrix above decodes from short prompts with no reuse. Parts:
+
+- **warm:** sessions of 32K, 128K and 195K tokens, one cold turn and five warm ones with 4K new tokens each. Time to
+  first token, reused tokens, and decode speed from the server's own token times.
+- **stall:** a live stream while a cold 128K prompt is read: the pauses the stream sees.
+- **fill:** sessions of about 128K until 60, 100 and 140% of the cache the server reports is used; at each level some
+  earlier sessions come back. How much of them was still cached, and the snapshot evictions.
+
+Replies in the history are fixed text, so every run and arm sends the same prompts. It empties the prefix cache
+first and leaves it full. Each run uses a fresh `cache_salt`, so a disk store cannot turn a cold prompt into a hit.
+Compare blocks on the Mac with `uv run tools/session_compare.py A1=... B1=... B2=... A2=...`: it prints the change next
+to the spread between blocks of one arm. The rule that decides is written in the window's gate plan.
+
+## Saved metrics (TODO P0-9)
+
+Counters start at zero with the server and were lost at every stop. Now the health supervisor saves the plain-text
+`/metrics` on every check (about 15 s) to `metrics-last.prom` in the window folder, and a compressed copy (about 8 KB) every
+5 minutes under `metrics/`. A planned stop takes one more; a failure-driven stop never waits for it. A failed
+scrape changes nothing: it is not a health signal. Benches are marked with a copy on each side, so
+`uv run tools/traffic.py WINDOW_FOLDER...` can take them out and show what the real traffic looked like.
+`identity.txt` now also keeps both ranks' cache plan and RoCE lines, because the rank logs are capped.
+
 ## Window checks (G1-G5)
 
 G1 and G2 run at every start, G3 runs throughout, G4 runs on a manual `serve` (automatic starts skip the

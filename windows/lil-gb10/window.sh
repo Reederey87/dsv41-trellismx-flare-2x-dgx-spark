@@ -41,6 +41,8 @@
 #   keep           start the health supervisor, disarm the dead-man timer, mark the window kept
 #   supervise LABEL  (unit dsv41-lil-supervise) after keep, stop the candidate when a rank, the head
 #                  watchdog or /health stays down; exits when the window closes
+#   sessions       the session bench (sessions.py): warm turns, a filled cache, a cold prompt next to a live stream
+#   metrics [TAG]  save the server's /metrics of the open window now (the supervisor does it on its own)
 #   fence [SECS]   open a window: node checks, the dead-man restore armed, the window label published
 #   download | wait-download | start | wait-ready | identity | smoke | bench   single steps
 #   stop           stop both candidate ranks and confirm their processes are gone on both nodes
@@ -493,6 +495,10 @@ cmd_wait_ready() {
     die "API not ready within $READY_TIMEOUT_S s"
 }
 
+start_lines() {  # LOG: what the start decided (cache plan and size, RoCE rails, prefix store), without the progress lines
+    grep -E '^\[ +OK +\] (Plan cache|Allocate cache|Connect RoCE transport|Join host prefix stores)\.' "$1"
+}
+
 cmd_identity() {
     need_window
     local p0 p1 core0 core1
@@ -508,6 +514,9 @@ cmd_identity() {
         echo "rank0_argv=$(tr '\0' ' ' < "/proc/$p0/cmdline")"
         echo "rank1_argv=$(peer_probe cat "/proc/$p1/cmdline" | tr '\0' ' ')"
         echo "revision=$REVISION deployment=$DEPLOYMENT"
+        # Kept here because the rank logs are capped and pruned (TODO P0-9).
+        start_lines "$STATE/rank-0.log" | sed 's/^/rank0_start=/' || true
+        peer_probe cat "$STATE/rank-1.log" | start_lines /dev/stdin | sed 's/^/rank1_start=/' || true
     } > "$STATE/identity.txt"
     grep -qx "rank0_exe_sha256=$FLARE_EXE_SHA256" "$STATE/identity.txt" || die "rank 0 runs another binary"
     grep -qx "rank1_exe_sha256=$FLARE_EXE_SHA256" "$STATE/identity.txt" || die "rank 1 runs another binary"
@@ -533,7 +542,7 @@ cmd_smoke() {  # [--dsml-trials N]: only that option passes through, so the targ
 }
 
 cmd_bench() {  # [--sampler deepseek|glm|both] [--warmup basic|full]; receipts carry no client traffic
-    local out label pid rc=0 extra=()
+    local out extra=()
     while (( $# )); do  # only these pass through: target, output, matrix and window label stay the kit's
         case $1 in
             --sampler) [[ ${2:-} =~ ^(deepseek|glm|both)$ ]] || die "bench --sampler takes deepseek, glm or both" ;;
@@ -542,9 +551,23 @@ cmd_bench() {  # [--sampler deepseek|glm|both] [--warmup basic|full]; receipts c
         esac
         extra+=("$1" "$2"); shift 2
     done
-    need_window; label=$LABEL
+    need_window
+    out="$STATE/bench-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
+    run_bench "$out" "$KIT/bench.py" --tokenizer "$R/tokenizer.json" --slot-cap "$MAX_CONCURRENCY" \
+        --reps "$BENCH_REPS" --decode-tokens "$BENCH_DECODE_TOKENS" --seed "$BENCH_SEED" \
+        --wide-concurrency "${BENCH_WIDE:-}" ${extra[@]+"${extra[@]}"}
+}
+
+cmd_sessions() {  # the session bench (TODO P0-8): about 25 minutes; it fills the prefix cache
+    (( $# == 0 )) || die "sessions takes no argument"
+    need_window
+    run_bench "$STATE/sessions-$(date -u +%Y%m%dT%H%M%SZ).jsonl" "$KIT/sessions.py" --seed "$BENCH_SEED"
+}
+
+run_bench() {  # OUT SCRIPT ARGS...: SCRIPT with the arguments every bench takes, while the client gate stays closed
+    local out=$1 script=$2 label=$LABEL pid rc=0; shift 2
     # Admission under the window lock: refuse an open gate before anything is published, then hold the
-    # window's bench lock (fd 6) for the bench's lifetime. bench.py inherits fd 6, so the gate stays
+    # window's bench lock (fd 6) for the bench's lifetime. The bench inherits fd 6, so the gate stays
     # closed while it runs even if this shell dies; a second bench of the same window is refused.
     { lock_wait 60 && bind_window "$label"; } || die "could not bind window $label"
     if gate_listening; then
@@ -553,17 +576,41 @@ cmd_bench() {  # [--sampler deepseek|glm|both] [--warmup basic|full]; receipts c
     fi
     { exec 6>"$STATE/.bench.lock" && flock -n 6; } 2>/dev/null || { exec 9>&-; die "another bench of window $label runs"; }
     exec 9>&-
-    out="$STATE/bench-$(date -u +%Y%m%dT%H%M%SZ).jsonl"
     pid=$(systemctl --user show dsv41-lil-r0.service -p MainPID --value) || pid=0  # names the server start
-    /usr/bin/python3 "$KIT/bench.py" --base "http://127.0.0.1:$API_PORT" --tokenizer "$R/tokenizer.json" \
-        --model "$SERVED_NAME" --slot-cap "$MAX_CONCURRENCY" --reps "$BENCH_REPS" \
-        --decode-tokens "$BENCH_DECODE_TOKENS" --seed "$BENCH_SEED" --worker "$WORKER" --window "$label" \
-        --wide-concurrency "${BENCH_WIDE:-}" --server-pid "${pid:-0}" --out "$out" ${extra[@]+"${extra[@]}"} || rc=$?
+    # The two scrapes mark the bench, so its requests can be taken out of the traffic record (TODO P0-9).
+    save_metrics bench-begin || log "no metrics at the start of the bench"
+    /usr/bin/python3 "$script" --base "http://127.0.0.1:$API_PORT" --model "$SERVED_NAME" --worker "$WORKER" \
+        --window "$label" --server-pid "${pid:-0}" --out "$out" "$@" || rc=$?
+    save_metrics bench-end || log "no metrics at the end of the bench"
     (( rc == 0 )) || die "bench failed (rc $rc)"
     ! gate_listening || die "the client gate is open after the bench; $out may hold client requests"
     bind_window "$label" || die "window $label closed during the bench; $out is not a receipt of a stable window"
     log "bench: client gate closed throughout ($out)"
     exec 6>&-  # the gate may open again from here
+}
+
+save_metrics() {  # [TAG]: the server's counters, which a stop would lose (TODO P0-9); never a health signal
+    # metrics-last.prom is the newest complete scrape. A compressed copy goes to metrics/ every METRICS_KEEP_S,
+    # and at once with a TAG (bench-begin, bench-end, stop). Bounded in time, and every failure is harmless.
+    local tag=${1:-} last now tmp="$STATE/.metrics.$$"
+    if ! curl -fsS -m "$METRICS_TIMEOUT_S" "http://127.0.0.1:$API_PORT/metrics" > "$tmp" 2>/dev/null \
+        || ! mv "$tmp" "$STATE/metrics-last.prom"; then
+        rm -f "$tmp"; return 1
+    fi
+    now=$(date +%s)
+    last=$(stat -c %Y "$STATE/metrics/.last" 2>/dev/null) || last=0
+    [[ -n $tag ]] || (( now - last >= METRICS_KEEP_S )) || return 0
+    if ! { mkdir -p "$STATE/metrics" && gzip -c "$STATE/metrics-last.prom" > "$tmp" \
+        && mv "$tmp" "$STATE/metrics/$(date -u +%Y%m%dT%H%M%SZ)${tag:+-$tag}.prom.gz" \
+        && touch "$STATE/metrics/.last"; }; then
+        rm -f "$tmp"; return 1
+    fi
+}
+
+cmd_metrics() {  # [TAG]
+    [[ ${1:-} =~ ^[a-z0-9-]*$ ]] || die "metrics takes a tag of letters, digits and dashes"
+    need_window
+    save_metrics "${1:-manual}" || die "no metrics saved (is the server up?)"
 }
 
 stop_candidate() {  # 0 only when the candidate is positively gone on both nodes
@@ -591,6 +638,7 @@ cmd_stop() {
     need_window; label=$LABEL
     lock_wait 60 || die "another controller command holds the lock"
     bind_window "$label" || die "window $label closed while waiting for the lock"
+    save_metrics stop || log "no last metrics before the stop"
     stop_candidate || die "candidate not confirmed gone on both nodes"
     log "candidate stopped on both nodes"
 }
@@ -609,6 +657,8 @@ restore_locked() {  # REASON; the caller holds the lock and has bound the window
     [[ -n ${DSV41_IN_WINDOW:-} ]] || systemctl --user stop dsv41-lil-serve.service 2>/dev/null || true
     systemctl --user stop dsv41-lil-dl0.service 2>/dev/null || true
     peer_probe systemctl --user stop dsv41-lil-dl1.service 2>/dev/null || true
+    # A planned stop takes one last scrape; a failure-driven one (abort-*, watchdog-*) never waits for it.
+    [[ $reason =~ ^(abort|watchdog)- ]] || save_metrics stop || log "no last metrics before the stop"
     if ! stop_candidate; then
         log "RESTORE INCOMPLETE: candidate not confirmed gone on both nodes"
         touch "$STATE/restore-incomplete"
@@ -777,6 +827,8 @@ cmd_supervise() {  # LABEL; once keeping starts, stops the candidate when it is 
             /bin/bash "$SELF" abort "candidate-down" "$label" || log "SUPERVISE: restore did not complete; a person must look"
             exit 0  # never loop on a failed restore
         fi
+        # After the decision above, so it cannot delay a safety stop; its result is never a health signal.
+        if [[ ! -e $STATE/aborting && ( -e $STATE/keeping || -e $STATE/kept ) ]]; then save_metrics || true; fi
         sleep "$SUPERVISE_EVERY_S"
     done
     log "health supervisor: window $label is closed; exiting"
@@ -1778,9 +1830,11 @@ case "${1:-}" in
     identity) cmd_identity ;;
     smoke) shift; cmd_smoke "$@" ;;
     bench) shift; cmd_bench "$@" ;;
+    sessions) shift; cmd_sessions "$@" ;;
+    metrics) cmd_metrics "${2:-}" ;;
     stop) cmd_stop ;;
     restore) cmd_restore manual ;;
     abort) log "ABORT: ${2:-unspecified}"; cmd_restore "abort-${2:-unspecified}" "${3:-}" ;;
     render) shift; render "$@" ;;
-    *) echo "usage: window.sh {install|preflight|serve [--auto]|arm|disarm|watchdog|units|experiment begin [DURATION]|end|adopt|status|recover|close REASON LABEL|ingress open|close|status|night|resume|inspect OUTDIR CORE0 CORE1|attention [ack]|prune DAYS|store [check FILE]|probe|keep|supervise LABEL|fence [SECS]|download|wait-download|start|wait-ready|identity|smoke|bench|stop|restore|abort REASON [LABEL]|render RANK CORE}" >&2; exit 2 ;;
+    *) echo "usage: window.sh {install|preflight|serve [--auto]|arm|disarm|watchdog|units|experiment begin [DURATION]|end|adopt|status|recover|close REASON LABEL|ingress open|close|status|night|resume|inspect OUTDIR CORE0 CORE1|attention [ack]|prune DAYS|store [check FILE]|probe|keep|supervise LABEL|fence [SECS]|download|wait-download|start|wait-ready|identity|smoke|bench|sessions|metrics [TAG]|stop|restore|abort REASON [LABEL]|render RANK CORE}" >&2; exit 2 ;;
 esac
