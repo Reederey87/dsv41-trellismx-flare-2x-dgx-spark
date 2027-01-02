@@ -11,10 +11,12 @@ The order of all runs is shuffled once from a fixed seed and --parallel runs are
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import math
 import os
 import random
+import re
 import shutil
 import statistics
 import subprocess
@@ -28,7 +30,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from effort_tasks import BUGS, EXERCISES, FEATURES
+from effort_tasks import BUGS, EXERCISES, FEATURES, NOTES
 
 HARNESS = "/Applications/DeepSeek Harness.app/Contents/Resources/runtime/cli/bin/dsh"
 RULES = ("\n\nWork only inside the current folder. Do not use the web. Python is `python3` and pytest is installed. Nobody can answer "
@@ -65,6 +67,7 @@ class PassThrough(BaseHTTPRequestHandler):
     """/<run>/v1/... -> the server's /v1/..., with the run's effort; one record per chat request."""
 
     upstream, efforts, records, lock = "", {}, {}, threading.Lock()
+    timeout = 60  # for reading a request; an agent that was killed must not keep a thread
 
     def log_message(self, *args):
         pass
@@ -101,10 +104,13 @@ class PassThrough(BaseHTTPRequestHandler):
         except urllib.error.HTTPError as error:
             text = error.read()
             row["error"] = f"{error.code} {text[:300].decode(errors='replace')}"
-            self.send_response(error.code)
-            self.end_headers()
-            self.wfile.write(text)
-        except OSError as error:  # the agent or the server hung up
+            try:
+                self.send_response(error.code)
+                self.end_headers()
+                self.wfile.write(text)
+            except OSError:
+                pass
+        except (OSError, http.client.HTTPException) as error:  # the agent or the server hung up
             row["error"] = type(error).__name__
         if chat:
             row["wall_s"] = time.monotonic() - began
@@ -119,7 +125,10 @@ def digest(lines: list[bytes]) -> dict:
     for line in lines:
         if not line.startswith(b"data: {"):
             continue
-        event = json.loads(line[6:])
+        try:
+            event = json.loads(line[6:])
+        except ValueError:  # cut off in the middle
+            continue
         usage = event.get("usage") or usage
         for choice in event.get("choices", []):
             delta = choice.get("delta") or {}
@@ -158,11 +167,13 @@ def prepare(task: str, where: Path, kit: Path, commit: str, exercises: Path) -> 
             shutil.copy(source / name, where / name)
         docs = [source / ".docs" / n for n in ("introduction.md", "instructions.md", "instructions.append.md")]
         prompt = "\n\n".join(d.read_text() for d in docs if d.exists())
-        prompt = f"Implement this exercise in {', '.join(names)}. Keep the names in the stub.\n\n{prompt}"
+        prompt = f"Implement this exercise in {', '.join(names)}. Keep the names in the stub.{NOTES.get(task, '')}\n\n{prompt}"
     else:
         archive = subprocess.run(["git", "-C", str(kit), "archive", commit], check=True, capture_output=True).stdout
         subprocess.run(["tar", "x", "-C", str(where)], input=archive, check=True)
         shutil.rmtree(where / "tests")
+        for name in ("effort_test.py", "effort_tasks.py"):  # a later kit commit holds the answers
+            (where / "tools" / name).unlink(missing_ok=True)
         if task in BUGS:
             file, right, wrong, report, _ = BUGS[task]
             source = (where / file).read_text()
@@ -179,31 +190,65 @@ def prepare(task: str, where: Path, kit: Path, commit: str, exercises: Path) -> 
 
 
 def judge(task: str, where: Path, kit: Path, commit: str, exercises: Path) -> tuple[bool, str]:
-    """Run the hidden tests on a copy of the result, without the network and with no writes outside that copy."""
+    """Run the hidden tests on a copy of the result, without the network and with no writes outside that copy. Links and pytest
+    settings made by the agent are left out, so they cannot decide the verdict."""
     copy = where.with_name("judge").resolve()
-    shutil.copytree(where, copy, symlinks=True, ignore=shutil.ignore_patterns(".git", "tests"))
+
+    def left_out(folder, names):
+        made = {"conftest.py", "pytest.ini", ".pytest.ini", "tox.ini", "setup.cfg"}
+        return {n for n in names if n in {".git", "tests", ".tmp"} | made or (Path(folder) / n).is_symlink()}
+    shutil.copytree(where, copy, ignore=left_out)
     if task in EXERCISES:
         tests = [p.name for p in (exercises / task).glob("*_test.py")]
         for name in tests:
             shutil.copy(exercises / task / name, copy / name)
     elif task in BUGS:
-        archive = subprocess.run(["git", "-C", str(kit), "archive", commit, "tests"], check=True, capture_output=True).stdout
+        archive = subprocess.run(["git", "-C", str(kit), "archive", commit, "tests", "pyproject.toml"], check=True, capture_output=True).stdout
         subprocess.run(["tar", "x", "-C", str(copy)], input=archive, check=True)
         tests = [f"tests/{BUGS[task][4]}"]
     else:
         (copy / "tests").mkdir()
         (copy / "tests/test_hidden.py").write_text(FEATURES[task][1])
         tests = ["tests/test_hidden.py"]
+    # On macOS mktemp and diff ignore TMPDIR: they write to the user's temp folder (65537 is its number in confstr) and to /tmp
+    mktemp = re.escape(str(Path(os.confstr(65537)).resolve() / "tmp."))
     profile = (f'(version 1)(allow default)(deny network-outbound (remote ip "*:*"))(allow network-outbound (remote ip "localhost:*"))'
-               f'(deny file-write*)(allow file-write* (subpath "{copy}") (subpath "/dev"))')
+               f'(deny file-write*)(allow file-write* (subpath "{copy}") (subpath "/dev") (regex #"^{mktemp}" #"^/private/tmp/diff[.]"))')
     (copy / ".tmp").mkdir()
+    env = {"PATH": os.environ["PATH"], "HOME": str(copy), "TMPDIR": str(copy / ".tmp"), "LANG": "en_US.UTF-8", "PYTHONDONTWRITEBYTECODE": "1"}
+    process = subprocess.Popen(["sandbox-exec", "-p", profile, sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests],
+                               cwd=copy, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
     try:
-        result = subprocess.run(["sandbox-exec", "-p", profile, sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests],
-                                cwd=copy, env={**os.environ, "TMPDIR": str(copy / ".tmp"), "PYTHONDONTWRITEBYTECODE": "1"},
-                                capture_output=True, text=True, timeout=300, check=False)
+        output, _ = process.communicate(timeout=300)
     except subprocess.TimeoutExpired:
         return False, "the hidden tests ran into their time limit"
-    return result.returncode == 0, (result.stdout.strip().splitlines() or [result.stderr[-200:]])[-1]
+    finally:
+        kill_group(process)
+    return process.returncode == 0, (output.strip().splitlines() or ["no output"])[-1]
+
+
+def check_judge(task: str, base: Path, kit: Path, commit: str, exercises: Path) -> str:
+    """A judge that fails right code or passes wrong code measures nothing. Return what is wrong with it for this task."""
+    verdicts = []
+    for right in (False, True):
+        where = base / task / ("right" if right else "wrong") / "work"
+        prepare(task, where, kit, commit, exercises)
+        if right and task in BUGS:
+            file, good, planted, *_ = BUGS[task]
+            (where / file).write_text((where / file).read_text().replace(planted, good))
+        elif right:
+            solution = json.loads((exercises / task / ".meta/config.json").read_text())["files"]["solution"][0]
+            shutil.copy(exercises / task / ".meta/example.py", where / solution)
+        verdicts.append(judge(task, where, kit, commit, exercises))
+    return "" if [v[0] for v in verdicts] == [False, True] else f"{task}: start {verdicts[0]}, right code {verdicts[1]}"
+
+
+def kill_group(process: subprocess.Popen) -> None:
+    """The process and whatever it left running."""
+    try:
+        os.killpg(process.pid, 9)
+    except (ProcessLookupError, PermissionError):  # all gone
+        pass
 
 
 def one(args, port: int, number: int, task: str, arm: str, repeat: int) -> dict:
@@ -225,23 +270,26 @@ def one(args, port: int, number: int, task: str, arm: str, repeat: int) -> dict:
             process.wait(timeout=args.limit_s)
         except subprocess.TimeoutExpired:
             timeout = True
-        try:  # whatever the agent left running
-            os.killpg(process.pid, 9)
-        except ProcessLookupError:
-            pass
+        kill_group(process)
         code = process.wait()
     wall = time.monotonic() - began
     passed, why = judge(task, where, args.kit, args.kit_commit, args.exercises)
-    requests = PassThrough.records.get(run, [])
+    with PassThrough.lock:
+        requests = list(PassThrough.records.get(run, ()))
     (base / "requests.json").write_text(json.dumps(requests, indent=1))
 
-    events = [json.loads(line) for line in (base / "events.jsonl").read_text().splitlines() if line.startswith("{")]
-    failed_calls = sum(e.get("type") == "tool_result" and e.get("status") != "completed" for e in events)
+    failed_calls = 0
+    for line in (base / "events.jsonl").read_text(errors="replace").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:  # not an event, or cut off when the time ran out
+            continue
+        failed_calls += isinstance(event, dict) and event.get("type") == "tool_result" and event.get("status") != "completed"
 
     def total(key):
         return sum(r.get(key) or 0 for r in requests)
     return {"run": run, "task": task, "arm": arm, "repeat": repeat, "passed": passed and not timeout, "why": why, "timeout": timeout,
-            "exit": code, "wall_s": round(wall, 1), "requests": len(requests), "model_s": round(total("wall_s"), 1),
+            "exit": code, "wall_s": max(round(wall, 1), 0.1), "requests": len(requests), "model_s": round(total("wall_s"), 1),
             **{k: total(k) for k in ("prompt_tokens", "cached_tokens", "completion_tokens", "reasoning_tokens", "tool_calls", "bad_calls", "empty")},
             "failed_calls": failed_calls, "errors": [r["error"] for r in requests if "error" in r]}
 
@@ -254,18 +302,18 @@ def compare(rows: list[dict], arm: str, control: str) -> tuple[float, float, int
         for r in rows:
             if r["arm"] == name:
                 logs.setdefault(r["task"], []).append(math.log(r["wall_s"]))
-        return {task: statistics.fmean(values) for task, values in logs.items()}
+        return {task: (len(values), statistics.fmean(values)) for task, values in sorted(logs.items())}
     mine, base = task_means(arm), task_means(control)
-    if mine.keys() != base.keys():
-        raise SystemExit(f"{arm} and {control} did not run the same tasks")
-    ratios, rng = [mine[t] - base[t] for t in mine], random.Random(1)
+    if not mine or {t: n for t, (n, _) in mine.items()} != {t: n for t, (n, _) in base.items()}:
+        raise SystemExit(f"{arm} and {control} did not run the same tasks equally often: no comparison")
+    ratios, rng = [mine[t][1] - base[t][1] for t in mine], random.Random(1)
     draws = sorted(statistics.median(rng.choices(ratios, k=len(ratios))) for _ in range(10000))
     failed = {name: sum(r["arm"] == name and not r["passed"] for r in rows) for name in (arm, control)}
     percent = (lambda x: 100 * (math.exp(x) - 1))
     return percent(statistics.median(ratios)), percent(draws[9500]), failed[arm] - failed[control]
 
 
-def report(rows: list[dict], control: str = "high") -> str:
+def report(rows: list[dict], control: str) -> str:
     """The rule (written down before the first run): keep a setting when its wall time is at least 15% lower than the control's, the
     upper bound is below zero, and it fails at most 1 more run in 20."""
     lines = ["| Effort | Runs | Passed | Time limit | Median wall | Against " + control + " | Upper bound | Output tokens | Requests | Bad calls "
@@ -294,7 +342,7 @@ def main() -> int:
     r.add_argument("--base", default="http://127.0.0.1:18899")
     r.add_argument("--model", default="deepseek-v4.1-lil-2.65")
     r.add_argument("--harness", default=HARNESS)
-    r.add_argument("--arms", nargs="+", default=["high", "low", "30"])
+    r.add_argument("--arms", nargs="+", default=["high", "low", "30"], help="the first one is the control")
     r.add_argument("--tasks", nargs="+", default=task_names(), choices=task_names())
     r.add_argument("--repeats", type=int, default=2)
     r.add_argument("--parallel", type=int, default=4)
@@ -302,14 +350,21 @@ def main() -> int:
     r.add_argument("--seed", type=int, default=20270102)
     p = sub.add_parser("report")
     p.add_argument("rows", type=Path)
+    p.add_argument("--control", default="high")
     args = parser.parse_args()
     if args.command == "report":
-        print(report([json.loads(line) for line in args.rows.read_text().splitlines()]))
+        print(report([json.loads(line) for line in args.rows.read_text().splitlines()], args.control))
         return 0
     args.out = args.out.resolve()
     args.out.mkdir(parents=True, exist_ok=True)
+    with ThreadPoolExecutor(args.parallel) as pool:  # the features have no model answer to check with
+        wrong = list(filter(None, pool.map(lambda t: check_judge(t, args.out / "judge-check", args.kit, args.kit_commit, args.exercises),
+                                           [t for t in args.tasks if t not in FEATURES])))
+    if wrong:
+        raise SystemExit("the judge is wrong, nothing was run:\n" + "\n".join(wrong))
     PassThrough.upstream = args.base
     proxy = ThreadingHTTPServer(("127.0.0.1", 0), PassThrough)
+    proxy.daemon_threads = True  # a request that never ends must not hold the exit
     threading.Thread(target=proxy.serve_forever, daemon=True).start()
     plan = [(task, arm, rep) for task in args.tasks for arm in args.arms for rep in range(args.repeats)]
     random.Random(args.seed).shuffle(plan)
@@ -323,7 +378,7 @@ def main() -> int:
                 output.flush()
                 print(len(rows), "of", len(plan), json.dumps({k: row[k] for k in ("run", "passed", "wall_s", "requests", "completion_tokens", "errors")}), flush=True)
         list(pool.map(work, [(n, *item) for n, item in enumerate(plan)]))
-    print(report(rows))
+    print(report(rows, args.arms[0]))
     return 0
 
 

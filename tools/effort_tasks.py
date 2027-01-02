@@ -3,6 +3,7 @@ GATE, GRAPH = "tools/speed_gate.py", "tools/graph_report.py"
 KIT = "windows/lil-gb10/"
 
 EXERCISES = ("book-store", "bowling", "connect", "dominoes", "forth", "poker", "pov", "sgf-parsing", "two-bucket", "zipper")
+NOTES = {"book-store": " The total is a whole number of cents."}  # its text leaves the unit out and its tests want cents
 
 # name: (file, right code, planted code, what the user reports, the test file that judges it)
 BUGS = {
@@ -81,8 +82,9 @@ def test_keywords(tmp_path):
     assert mr.report([f], since=datetime(2026, 12, 30, 10, 4, tzinfo=timezone.utc), until=None)[0]["lines"] == 2
 
 def test_bad_time(tmp_path):
-    with pytest.raises(SystemExit) as e: mr.main([str(window(tmp_path)), "--since", "yesterday"])
-    assert e.value.code == 2
+    try: code = mr.main([str(window(tmp_path)), "--since", "yesterday"])
+    except SystemExit as e: code = e.code
+    assert code == 2
 
 def test_all_outside(tmp_path, capsys):
     f = tmp_path / "v"; f.mkdir()
